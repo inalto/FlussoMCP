@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["FlussoMCP contributors"]
-repository = "https://github.com/flussomcp/flussomcp"
+repository = "https://github.com/inalto/FlussoMCP"
 rust-version = "1.95"
 
 [workspace.dependencies]

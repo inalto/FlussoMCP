@@ -9,7 +9,7 @@ import { Button, CopyButton, ErrorState, Skeleton, toast } from "@/components/ui
 import { settingsMessages, type SettingsKey } from "./messages";
 import { SettingsSection } from "./parts";
 
-const REPO = "https://github.com/flussomcp/flussomcp";
+const REPO = "https://github.com/inalto/FlussoMCP";
 const VAULT_LABEL: Record<MasterKeySource, SettingsKey> = { keychain: "vaultKeychain", file: "vaultFile", provided: "vaultProvided" };
 
 export function AboutSection() {
