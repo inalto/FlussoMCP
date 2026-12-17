@@ -1,0 +1,31 @@
+[package]
+name = "flusso-engine"
+description = "FlussoMCP engine: tool catalog, approval engine, executor, guidelines and the MCP Streamable HTTP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flusso-core.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+similar = "3.3.0"
+ammonia = "4.2.6"
+
+[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+tempfile.workspace = true
+# Real backends, used only by tests/e2e_real.rs and examples/headless.rs (the library itself
+# depends on flusso-core only, see docs/CONTRACTS.md 3.3).
+flusso-files.workspace = true
+flusso-mail.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }

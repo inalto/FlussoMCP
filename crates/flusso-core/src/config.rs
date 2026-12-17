@@ -1,0 +1,1155 @@
+//! Configuration export / import, database backups and restore (DESIGN.md section 8).
+//!
+//! # Export
+//! [`export_config`] builds a [`ConfigBundle`] (`*.flusso.json`): settings (without the
+//! runtime switches `server.paused` / `approval.auto_all_until`), tags and taggings, mail
+//! accounts, categories, folders, API keys (hashes only), tool policies, auto rules and
+//! guidelines. Secrets are excluded unless a passphrase is given: then they are encrypted
+//! with a key derived by Argon2id (random salt) and XChaCha20-Poly1305.
+//!
+//! # Import
+//! [`preview_import`] counts items and lists conflicts; [`apply_import`] applies the bundle in
+//! a single transaction:
+//! - `merge`: items are added or updated by id. A tag / category whose *name* already exists
+//!   under another id is merged into the existing one (references are remapped).
+//! - `replace`: the whole configuration is replaced (history of actions and activity is
+//!   kept). Secrets not referenced by the imported accounts/folders are deleted.
+//!
+//! In both modes the runtime switches are never imported (an import cannot enable
+//! auto-approve), and `secret_ref`s pointing to secrets that do not exist are cleared, so
+//! the UI shows "password missing".
+//!
+//! # Backup and restore
+//! [`backup_now`] writes a consistent copy with `VACUUM INTO` to
+//! `<data>/backups/flusso-YYYYMMDD-HHMMSS.db` (UTC) and keeps the newest `keep` of them.
+//! Restoring cannot happen under an open connection, so it is two-step:
+//! [`schedule_restore`] validates the backup and writes `<data>/restore.pending`; at the next
+//! start the shell calls [`apply_pending_restore`] **before** `Store::open`, which saves the
+//! current database as `backups/pre-restore-YYYYMMDD-HHMMSS.db` (never rotated) and swaps the
+//! files. Backups contain secrets encrypted with this machine's master key: they restore
+//! secrets only where that key is available.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rusqlite::{OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{CoreError, Result};
+use crate::models::*;
+use crate::paths::DataPaths;
+use crate::secrets::{CANARY_REF, SealedSecret, SecretVault};
+use crate::store::{ApiKeyRecord, SCHEMA_VERSION, Store};
+use crate::util::{Timestamp, b64_decode, b64_encode, now};
+
+/// Version of the export format written by this build.
+pub const CONFIG_FORMAT_VERSION: u32 = 1;
+/// Suggested file extension of exports.
+pub const CONFIG_FILE_EXTENSION: &str = "flusso.json";
+const APP_MARKER: &str = "FlussoMCP";
+
+// Argon2id cost (memory in KiB). Lower in unit tests to keep them fast.
+const KDF_M_COST: u32 = if cfg!(test) { 1024 } else { 64 * 1024 };
+const KDF_T_COST: u32 = if cfg!(test) { 1 } else { 3 };
+const KDF_P_COST: u32 = 1;
+// Upper bounds accepted when reading a bundle (a hostile file must not exhaust memory).
+const KDF_MAX_M_COST: u32 = 1024 * 1024;
+const KDF_MAX_T_COST: u32 = 20;
+
+// ---------------------------------------------------------------------------------------------
+// Bundle types
+// ---------------------------------------------------------------------------------------------
+
+/// Argon2id parameters and salt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfParams {
+    /// Always `argon2id`.
+    pub algorithm: String,
+    /// Memory in KiB.
+    pub m_cost: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    /// Base64.
+    pub salt: String,
+}
+
+/// Passphrase-encrypted secrets: plaintext is the JSON object `{ ref: value }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedSecrets {
+    pub kdf: KdfParams,
+    /// Always `xchacha20poly1305`.
+    pub cipher: String,
+    /// Base64, 24 bytes.
+    pub nonce: String,
+    /// Base64.
+    pub ciphertext: String,
+    pub count: u32,
+}
+
+/// Content of a `*.flusso.json` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigBundle {
+    pub format_version: u32,
+    /// Always `FlussoMCP`.
+    pub app: String,
+    pub app_version: String,
+    pub exported_at: Timestamp,
+    pub settings: Settings,
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+    #[serde(default)]
+    pub taggings: Vec<Tagging>,
+    #[serde(default)]
+    pub mail_accounts: Vec<MailAccount>,
+    #[serde(default)]
+    pub categories: Vec<Category>,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
+    #[serde(default)]
+    pub api_keys: Vec<ApiKeyRecord>,
+    #[serde(default)]
+    pub tool_settings: Vec<ToolSettings>,
+    #[serde(default)]
+    pub auto_rules: Vec<AutoRule>,
+    #[serde(default)]
+    pub guidelines: Vec<Guideline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<EncryptedSecrets>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportMode {
+    Merge,
+    Replace,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCounts {
+    pub tags: u32,
+    pub taggings: u32,
+    pub mail_accounts: u32,
+    pub categories: u32,
+    pub folders: u32,
+    pub api_keys: u32,
+    pub tool_settings: u32,
+    pub auto_rules: u32,
+    pub guidelines: u32,
+    pub secrets: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolution {
+    /// Same id exists: merge updates it.
+    UpdateExisting,
+    /// Same name under another id: merge maps the incoming item onto the existing one.
+    MergeByName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportConflict {
+    /// `tag`, `category`, `mail_account`, `folder`, `api_key`, `auto_rule`, `guideline`.
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub resolution: ConflictResolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPreview {
+    pub format_version: u32,
+    pub app_version: String,
+    pub exported_at: Timestamp,
+    pub counts: ImportCounts,
+    /// Conflicts relevant to `merge` (in `replace` everything is overwritten).
+    pub conflicts: Vec<ImportConflict>,
+    /// The bundle carries encrypted secrets (a passphrase is needed to import them).
+    pub has_secrets: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub mode: ImportMode,
+    pub counts: ImportCounts,
+    pub warnings: Vec<String>,
+}
+
+/// Result of the `config_import_pick` command: the chosen file and its preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSelection {
+    pub path: String,
+    pub preview: ImportPreview,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Passphrase crypto
+// ---------------------------------------------------------------------------------------------
+
+fn derive_key(passphrase: &str, kdf: &KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+    if kdf.algorithm != "argon2id" {
+        return Err(CoreError::UnsupportedFormat(format!("unknown KDF '{}'", kdf.algorithm)));
+    }
+    if kdf.m_cost > KDF_MAX_M_COST || kdf.t_cost > KDF_MAX_T_COST || kdf.p_cost == 0 || kdf.p_cost > 16 {
+        return Err(CoreError::UnsupportedFormat("KDF parameters out of the accepted range".into()));
+    }
+    let salt = b64_decode(&kdf.salt)?;
+    let params = argon2::Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(32))
+        .map_err(|e| CoreError::Crypto(format!("invalid KDF parameters: {e}")))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(passphrase.as_bytes(), &salt, &mut key[..])
+        .map_err(|e| CoreError::Crypto(format!("key derivation failed: {e}")))?;
+    Ok(key)
+}
+
+fn encrypt_secrets(passphrase: &str, secrets: &BTreeMap<String, Zeroizing<String>>) -> Result<EncryptedSecrets> {
+    if passphrase.chars().count() < 8 {
+        return Err(CoreError::InvalidInput("the passphrase must be at least 8 characters".into()));
+    }
+    let mut salt = [0u8; 16];
+    rand::fill(&mut salt[..]);
+    let kdf = KdfParams {
+        algorithm: "argon2id".into(),
+        m_cost: KDF_M_COST,
+        t_cost: KDF_T_COST,
+        p_cost: KDF_P_COST,
+        salt: b64_encode(&salt),
+    };
+    let key = derive_key(passphrase, &kdf)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|e| CoreError::Crypto(e.to_string()))?;
+    let plain_map: BTreeMap<&str, &str> = secrets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let plaintext = Zeroizing::new(serde_json::to_vec(&plain_map)?);
+    let mut nonce = [0u8; 24];
+    rand::fill(&mut nonce[..]);
+    let ciphertext = cipher
+        .encrypt(&XNonce::from(nonce), plaintext.as_slice())
+        .map_err(|_| CoreError::Crypto("encryption failed".into()))?;
+    Ok(EncryptedSecrets {
+        kdf,
+        cipher: "xchacha20poly1305".into(),
+        nonce: b64_encode(&nonce),
+        ciphertext: b64_encode(&ciphertext),
+        count: secrets.len() as u32,
+    })
+}
+
+fn decrypt_secrets(passphrase: &str, enc: &EncryptedSecrets) -> Result<BTreeMap<String, Zeroizing<String>>> {
+    if enc.cipher != "xchacha20poly1305" {
+        return Err(CoreError::UnsupportedFormat(format!("unknown cipher '{}'", enc.cipher)));
+    }
+    let key = derive_key(passphrase, &enc.kdf)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|e| CoreError::Crypto(e.to_string()))?;
+    let nonce_bytes = b64_decode(&enc.nonce)?;
+    let nonce = XNonce::try_from(nonce_bytes.as_slice()).map_err(|_| CoreError::WrongPassphrase)?;
+    let ciphertext = b64_decode(&enc.ciphertext)?;
+    let plain = Zeroizing::new(cipher.decrypt(&nonce, ciphertext.as_slice()).map_err(|_| CoreError::WrongPassphrase)?);
+    let map: BTreeMap<String, String> = serde_json::from_slice(&plain).map_err(|_| CoreError::WrongPassphrase)?;
+    Ok(map.into_iter().map(|(k, v)| (k, Zeroizing::new(v))).collect())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------------------------
+
+/// Builds an export. With `passphrase` (min 8 characters) the secrets are included,
+/// encrypted; `vault` is then required.
+pub fn export_config(store: &Store, vault: Option<&SecretVault>, passphrase: Option<&str>) -> Result<ConfigBundle> {
+    let secrets = match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let vault = vault.ok_or_else(|| CoreError::InvalidInput("the vault is needed to export secrets".into()))?;
+            Some(encrypt_secrets(p, &vault.decrypt_all()?)?)
+        }
+        None => None,
+    };
+    let mut settings = store.get_settings()?;
+    // Runtime switches are not configuration.
+    let defaults = Settings::default();
+    settings.server.paused = defaults.server.paused;
+    settings.approval.auto_all_until = defaults.approval.auto_all_until;
+    Ok(ConfigBundle {
+        format_version: CONFIG_FORMAT_VERSION,
+        app: APP_MARKER.into(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        exported_at: now(),
+        settings,
+        tags: store.list_tags()?,
+        taggings: store.list_taggings()?,
+        mail_accounts: store.list_mail_accounts()?,
+        categories: store.list_categories()?,
+        folders: store.list_folders()?,
+        api_keys: store.list_api_key_records()?,
+        tool_settings: store.list_tool_settings()?,
+        auto_rules: store.list_auto_rules()?,
+        guidelines: store.list_guidelines()?,
+        secrets,
+    })
+}
+
+/// Pretty JSON of a bundle.
+pub fn bundle_to_json(bundle: &ConfigBundle) -> Result<String> {
+    Ok(serde_json::to_string_pretty(bundle)?)
+}
+
+/// Parses and checks a bundle (`app` marker and supported `format_version`).
+pub fn parse_bundle(json: &str) -> Result<ConfigBundle> {
+    let probe: serde_json::Value = serde_json::from_str(json)?;
+    if probe.get("app").and_then(|v| v.as_str()) != Some(APP_MARKER) {
+        return Err(CoreError::UnsupportedFormat("not a FlussoMCP configuration file".into()));
+    }
+    let version = probe.get("format_version").and_then(|v| v.as_u64()).unwrap_or(0);
+    if version == 0 || version > u64::from(CONFIG_FORMAT_VERSION) {
+        return Err(CoreError::UnsupportedFormat(format!(
+            "configuration format {version} is not supported by this version (max {CONFIG_FORMAT_VERSION})"
+        )));
+    }
+    Ok(serde_json::from_value(probe)?)
+}
+
+/// Writes a bundle to a file (atomically: temp file + rename).
+pub fn write_bundle(path: &Path, bundle: &ConfigBundle) -> Result<()> {
+    let json = bundle_to_json(bundle)?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Reads and parses a bundle file.
+pub fn read_bundle(path: &Path) -> Result<ConfigBundle> {
+    parse_bundle(&std::fs::read_to_string(path)?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------------------------
+
+fn bundle_counts(b: &ConfigBundle) -> ImportCounts {
+    ImportCounts {
+        tags: b.tags.len() as u32,
+        taggings: b.taggings.len() as u32,
+        mail_accounts: b.mail_accounts.len() as u32,
+        categories: b.categories.len() as u32,
+        folders: b.folders.len() as u32,
+        api_keys: b.api_keys.len() as u32,
+        tool_settings: b.tool_settings.len() as u32,
+        auto_rules: b.auto_rules.len() as u32,
+        guidelines: b.guidelines.len() as u32,
+        secrets: b.secrets.as_ref().map_or(0, |s| s.count),
+    }
+}
+
+/// Counts, conflicts and warnings, without changing anything.
+pub fn preview_import(store: &Store, bundle: &ConfigBundle) -> Result<ImportPreview> {
+    let mut conflicts = Vec::new();
+    let mut push = |kind: &str, id: &str, name: &str, resolution| {
+        conflicts.push(ImportConflict { kind: kind.into(), id: id.into(), name: name.into(), resolution })
+    };
+
+    let tags = store.list_tags()?;
+    for t in &bundle.tags {
+        if tags.iter().any(|x| x.id == t.id) {
+            push("tag", &t.id, &t.name, ConflictResolution::UpdateExisting);
+        } else if tags.iter().any(|x| x.name.eq_ignore_ascii_case(&t.name)) {
+            push("tag", &t.id, &t.name, ConflictResolution::MergeByName);
+        }
+    }
+    let cats = store.list_categories()?;
+    for c in &bundle.categories {
+        if cats.iter().any(|x| x.id == c.id) {
+            push("category", &c.id, &c.name, ConflictResolution::UpdateExisting);
+        } else if cats.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) {
+            push("category", &c.id, &c.name, ConflictResolution::MergeByName);
+        }
+    }
+    let ids = |v: Vec<String>| v.into_iter().collect::<HashSet<_>>();
+    let accounts = ids(store.list_mail_accounts()?.into_iter().map(|a| a.id).collect());
+    for a in bundle.mail_accounts.iter().filter(|a| accounts.contains(&a.id)) {
+        push("mail_account", &a.id, &a.name, ConflictResolution::UpdateExisting);
+    }
+    let folders = ids(store.list_folders()?.into_iter().map(|f| f.id).collect());
+    for f in bundle.folders.iter().filter(|f| folders.contains(&f.id)) {
+        push("folder", &f.id, &f.name, ConflictResolution::UpdateExisting);
+    }
+    let keys = ids(store.list_api_keys()?.into_iter().map(|k| k.id).collect());
+    for k in bundle.api_keys.iter().filter(|k| keys.contains(&k.key.id)) {
+        push("api_key", &k.key.id, &k.key.name, ConflictResolution::UpdateExisting);
+    }
+    let rules = ids(store.list_auto_rules()?.into_iter().map(|r| r.id).collect());
+    for r in bundle.auto_rules.iter().filter(|r| rules.contains(&r.id)) {
+        push("auto_rule", &r.id, &r.tool, ConflictResolution::UpdateExisting);
+    }
+    let guides = ids(store.list_guidelines()?.into_iter().map(|g| g.id).collect());
+    for g in bundle.guidelines.iter().filter(|g| guides.contains(&g.id)) {
+        push("guideline", &g.id, &g.title, ConflictResolution::UpdateExisting);
+    }
+
+    Ok(ImportPreview {
+        format_version: bundle.format_version,
+        app_version: bundle.app_version.clone(),
+        exported_at: bundle.exported_at,
+        counts: bundle_counts(bundle),
+        conflicts,
+        has_secrets: bundle.secrets.is_some(),
+        warnings: bundle_warnings(bundle),
+    })
+}
+
+fn bundle_warnings(bundle: &ConfigBundle) -> Vec<String> {
+    let mut w = Vec::new();
+    for f in &bundle.folders {
+        if let FolderConfig::Local(c) = &f.config
+            && !Path::new(&c.path).is_dir()
+        {
+            w.push(format!("Folder '{}': path {} does not exist on this computer", f.name, c.path));
+        }
+    }
+    let cat_ids: HashSet<&str> = bundle.categories.iter().map(|c| c.id.as_str()).collect();
+    for f in &bundle.folders {
+        if !cat_ids.contains(f.category_id.as_str()) {
+            w.push(format!("Folder '{}' refers to a category missing from the file", f.name));
+        }
+    }
+    w
+}
+
+/// Applies a bundle in one transaction (see module docs). With encrypted secrets in the
+/// bundle: `passphrase` + `vault` import them (wrong passphrase -> `WrongPassphrase`, nothing
+/// changed); without a passphrase they are skipped with a warning.
+pub fn apply_import(
+    store: &Store,
+    vault: Option<&SecretVault>,
+    bundle: &ConfigBundle,
+    mode: ImportMode,
+    passphrase: Option<&str>,
+) -> Result<ImportReport> {
+    let mut warnings = bundle_warnings(bundle);
+
+    // 1. Secrets: decrypt and re-seal with this machine's key before touching the DB.
+    let mut sealed: Vec<(String, SealedSecret)> = Vec::new();
+    if let Some(enc) = &bundle.secrets {
+        match (passphrase.filter(|p| !p.is_empty()), vault) {
+            (Some(p), Some(v)) => {
+                for (r, value) in decrypt_secrets(p, enc)? {
+                    if r == CANARY_REF {
+                        continue;
+                    }
+                    let s = v.seal(&r, &value)?;
+                    sealed.push((r, s));
+                }
+            }
+            (Some(_), None) => warnings.push("Secrets not imported: the vault is not available".into()),
+            (None, _) => warnings.push("Secrets not imported: no passphrase given".into()),
+        }
+    }
+
+    let settings_ok = match crate::store::settings_validate(&bundle.settings) {
+        Ok(()) => true,
+        Err(e) => {
+            warnings.push(format!("Settings not imported: {e}"));
+            false
+        }
+    };
+
+    let counts = store.with_tx(|tx| {
+        let mut counts = ImportCounts::default();
+        if mode == ImportMode::Replace {
+            tx.execute_batch(
+                "DELETE FROM taggings; DELETE FROM auto_rules; DELETE FROM tool_settings; DELETE FROM guidelines;
+                 DELETE FROM api_keys; DELETE FROM folders; DELETE FROM categories; DELETE FROM mail_accounts;
+                 DELETE FROM tags;",
+            )?;
+        }
+
+        // Tags (with remap by name in merge mode).
+        let mut tag_map: HashMap<String, String> = HashMap::new();
+        for t in &bundle.tags {
+            let by_id: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", [&t.id], |r| r.get(0))?;
+            let by_name: Option<String> = tx
+                .query_row("SELECT id FROM tags WHERE name = ?1 AND id != ?2", params![t.name, t.id], |r| r.get(0))
+                .optional()?;
+            if by_id {
+                if by_name.is_some() {
+                    tx.execute(
+                        "UPDATE tags SET color = ?2, description = ?3 WHERE id = ?1",
+                        params![t.id, t.color, t.description],
+                    )?;
+                    warnings.push(format!("Tag '{}' kept its current name (name already used)", t.name));
+                } else {
+                    tx.execute(
+                        "UPDATE tags SET name = ?2, color = ?3, description = ?4 WHERE id = ?1",
+                        params![t.id, t.name, t.color, t.description],
+                    )?;
+                }
+                tag_map.insert(t.id.clone(), t.id.clone());
+            } else if let Some(existing) = by_name {
+                tag_map.insert(t.id.clone(), existing);
+            } else {
+                tx.execute(
+                    "INSERT INTO tags(id, name, color, description, builtin) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![t.id, t.name, t.color, t.description, t.builtin],
+                )?;
+                tag_map.insert(t.id.clone(), t.id.clone());
+            }
+            counts.tags += 1;
+        }
+        let map_tag = |id: &str| tag_map.get(id).cloned().unwrap_or_else(|| id.to_owned());
+
+        // Categories (same strategy).
+        let mut cat_map: HashMap<String, String> = HashMap::new();
+        for c in &bundle.categories {
+            let by_id: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)", [&c.id], |r| r.get(0))?;
+            let by_name: Option<String> = tx
+                .query_row("SELECT id FROM categories WHERE name = ?1 AND id != ?2", params![c.name, c.id], |r| r.get(0))
+                .optional()?;
+            if by_id {
+                let name_sql = if by_name.is_some() { "name" } else { "?2" };
+                tx.execute(
+                    &format!("UPDATE categories SET name = {name_sql}, icon = ?3, color = ?4, sort = ?5 WHERE id = ?1"),
+                    params![c.id, c.name, c.icon, c.color, c.sort],
+                )?;
+                cat_map.insert(c.id.clone(), c.id.clone());
+            } else if let Some(existing) = by_name {
+                cat_map.insert(c.id.clone(), existing);
+            } else {
+                crate::store::insert_category(tx, c)?;
+                cat_map.insert(c.id.clone(), c.id.clone());
+            }
+            counts.categories += 1;
+        }
+
+        for a in &bundle.mail_accounts {
+            tx.execute("DELETE FROM mail_accounts WHERE id = ?1", [&a.id])?;
+            crate::store::insert_account(tx, a)?;
+            counts.mail_accounts += 1;
+        }
+
+        for f in &bundle.folders {
+            let mut f = f.clone();
+            f.category_id = cat_map.get(&f.category_id).cloned().unwrap_or(f.category_id);
+            let cat_exists: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)", [&f.category_id], |r| r.get(0))?;
+            if !cat_exists {
+                // Put orphans in the first category (create one if there is none).
+                let first: Option<String> =
+                    tx.query_row("SELECT id FROM categories ORDER BY sort LIMIT 1", [], |r| r.get(0)).optional()?;
+                f.category_id = match first {
+                    Some(id) => id,
+                    None => {
+                        let cat = Category {
+                            id: CATEGORY_DOCUMENTS_ID.into(),
+                            name: "Documenti".into(),
+                            icon: "file-text".into(),
+                            color: "#0B6E79".into(),
+                            sort: 0,
+                        };
+                        crate::store::insert_category(tx, &cat)?;
+                        cat.id
+                    }
+                };
+            }
+            tx.execute("DELETE FROM folders WHERE id = ?1", [&f.id])?;
+            crate::store::insert_folder(tx, &f)?;
+            counts.folders += 1;
+        }
+
+        for k in &bundle.api_keys {
+            let mut k = k.clone();
+            for sel in [&mut k.key.scopes.tools, &mut k.key.scopes.mail_accounts, &mut k.key.scopes.folders] {
+                if let Some(ids) = sel.tag_ids_mut() {
+                    for id in ids.iter_mut() {
+                        *id = map_tag(id);
+                    }
+                }
+            }
+            tx.execute("DELETE FROM api_keys WHERE id = ?1 OR hash = ?2", params![k.key.id, k.hash])?;
+            crate::store::insert_api_key_record(tx, &k)?;
+            counts.api_keys += 1;
+        }
+
+        for t in &bundle.tool_settings {
+            crate::store::upsert_tool_settings(tx, t)?;
+            counts.tool_settings += 1;
+        }
+
+        for r in &bundle.auto_rules {
+            tx.execute("DELETE FROM auto_rules WHERE id = ?1", [&r.id])?;
+            crate::store::insert_rule(tx, r)?;
+            counts.auto_rules += 1;
+        }
+
+        for g in &bundle.guidelines {
+            tx.execute("DELETE FROM guidelines WHERE id = ?1", [&g.id])?;
+            crate::store::insert_guideline(tx, g)?;
+            counts.guidelines += 1;
+        }
+
+        // Taggings: the bundle's tag set wins for every target it describes.
+        let mut targets: HashSet<(TagTargetKind, String)> = HashSet::new();
+        targets.extend(bundle.mail_accounts.iter().map(|a| (TagTargetKind::MailAccount, a.id.clone())));
+        targets.extend(bundle.folders.iter().map(|f| (TagTargetKind::Folder, f.id.clone())));
+        targets.extend(bundle.guidelines.iter().map(|g| (TagTargetKind::Guideline, g.id.clone())));
+        targets.extend(bundle.tool_settings.iter().map(|t| (TagTargetKind::Tool, t.tool.clone())));
+        targets.extend(bundle.taggings.iter().map(|t| (t.target_kind, t.target_id.clone())));
+        for (kind, id) in &targets {
+            tx.execute(
+                "DELETE FROM taggings WHERE target_kind = ?1 AND target_id = ?2",
+                params![kind.as_str(), id],
+            )?;
+        }
+        for t in &bundle.taggings {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO taggings(tag_id, target_kind, target_id)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS(SELECT 1 FROM tags WHERE id = ?1)",
+                params![map_tag(&t.tag_id), t.target_kind.as_str(), t.target_id],
+            )?;
+            counts.taggings += n as u32;
+        }
+
+        if settings_ok {
+            crate::store::write_settings(tx, &bundle.settings)?;
+        }
+
+        for (r, s) in &sealed {
+            crate::store::put_secret_raw_conn(tx, r, &s.nonce, &s.ciphertext)?;
+            counts.secrets += 1;
+        }
+
+        if mode == ImportMode::Replace {
+            tx.execute(
+                "DELETE FROM secrets WHERE ref != ?1 AND ref NOT IN (
+                    SELECT secret_ref FROM mail_accounts WHERE secret_ref IS NOT NULL
+                    UNION SELECT secret_ref FROM folders WHERE secret_ref IS NOT NULL)",
+                [CANARY_REF],
+            )?;
+        }
+        tx.execute(
+            "UPDATE mail_accounts SET secret_ref = NULL
+             WHERE secret_ref IS NOT NULL AND secret_ref NOT IN (SELECT ref FROM secrets)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE folders SET secret_ref = NULL WHERE secret_ref IS NOT NULL AND secret_ref NOT IN (SELECT ref FROM secrets)",
+            [],
+        )?;
+        crate::store::reseed_builtin_tags(tx)?;
+        Ok(counts)
+    })?;
+
+    Ok(ImportReport { mode, counts, warnings })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backups
+// ---------------------------------------------------------------------------------------------
+
+const BACKUP_PREFIX: &str = "flusso-";
+const SAFETY_PREFIX: &str = "pre-restore-";
+const STAMP: &str = "%Y%m%d-%H%M%S";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub created_at: Timestamp,
+    /// Copy taken automatically before a restore (`pre-restore-*.db`, not rotated).
+    pub safety_copy: bool,
+}
+
+/// Restore scheduled for the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreScheduled {
+    pub file_name: String,
+    pub restart_required: bool,
+}
+
+/// `(timestamp, sequence)` from `<prefix>YYYYMMDD-HHMMSS[-N].db`.
+fn parse_stamp(name: &str, prefix: &str) -> Option<(Timestamp, u32)> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".db")?;
+    let stamp = rest.get(..15)?;
+    let seq = match rest.get(15..)? {
+        "" => 0,
+        s => s.strip_prefix('-')?.parse().ok()?,
+    };
+    let ts = chrono::NaiveDateTime::parse_from_str(stamp, STAMP).ok()?.and_utc();
+    Some((ts, seq))
+}
+
+fn backup_info(path: &Path) -> Option<BackupInfo> {
+    let name = path.file_name()?.to_str()?.to_owned();
+    let ((created, _), safety) = if let Some(t) = parse_stamp(&name, BACKUP_PREFIX) {
+        (t, false)
+    } else {
+        (parse_stamp(&name, SAFETY_PREFIX)?, true)
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then_some(BackupInfo {
+        file_name: name,
+        size_bytes: meta.len(),
+        created_at: created,
+        safety_copy: safety,
+    })
+}
+
+/// Backups in `dir`, newest first (missing dir = empty list).
+pub fn list_backups(dir: &Path) -> Result<Vec<BackupInfo>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out: Vec<BackupInfo> = rd.filter_map(|e| e.ok()).filter_map(|e| backup_info(&e.path())).collect();
+    let seq = |b: &BackupInfo| {
+        parse_stamp(&b.file_name, BACKUP_PREFIX)
+            .or_else(|| parse_stamp(&b.file_name, SAFETY_PREFIX))
+            .map_or(0, |(_, n)| n)
+    };
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(seq(b).cmp(&seq(a))));
+    Ok(out)
+}
+
+/// Next free name for this second; the sequence always grows so ordering stays correct
+/// even after rotation removed lower numbers.
+fn unique_path(dir: &Path, prefix: &str, at: Timestamp) -> PathBuf {
+    let stamp = at.format(STAMP).to_string();
+    let next = list_backups(dir)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| parse_stamp(&b.file_name, prefix))
+        .filter(|(t, _)| t.format(STAMP).to_string() == stamp)
+        .map(|(_, n)| n + 1)
+        .max();
+    let mut n = next.unwrap_or(0);
+    loop {
+        let name = if n == 0 { format!("{prefix}{stamp}.db") } else { format!("{prefix}{stamp}-{n}.db") };
+        let path = dir.join(name);
+        if !path.exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+fn vacuum_into(conn: &rusqlite::Connection, target: &Path) -> Result<()> {
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| CoreError::DataDir(format!("backup path is not valid UTF-8: {}", target.display())))?;
+    conn.execute("VACUUM INTO ?1", [target_str])?;
+    Ok(())
+}
+
+/// Consistent copy of the database into `dir`, then rotation keeping the newest `keep`
+/// regular backups. Blocking (may take a moment on large databases).
+pub fn backup_now(store: &Store, dir: &Path, keep: u32) -> Result<BackupInfo> {
+    std::fs::create_dir_all(dir)?;
+    let path = unique_path(dir, BACKUP_PREFIX, now());
+    store.with_conn(|c| vacuum_into(c, &path))?;
+    rotate_backups(dir, keep)?;
+    backup_info(&path).ok_or_else(|| CoreError::DataDir("backup file not found after writing".into()))
+}
+
+/// Deletes regular backups beyond the newest `keep` (safety copies are never deleted).
+pub fn rotate_backups(dir: &Path, keep: u32) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    let regular: Vec<BackupInfo> = list_backups(dir)?.into_iter().filter(|b| !b.safety_copy).collect();
+    for b in regular.iter().skip(keep.max(1) as usize) {
+        std::fs::remove_file(dir.join(&b.file_name))?;
+        removed.push(b.file_name.clone());
+    }
+    Ok(removed)
+}
+
+/// Daily automatic backup: makes one if no regular backup exists for today's local date.
+pub fn backup_if_due(store: &Store, dir: &Path, keep: u32) -> Result<Option<BackupInfo>> {
+    let today = chrono::Local::now().date_naive();
+    let done_today = list_backups(dir)?
+        .iter()
+        .any(|b| !b.safety_copy && b.created_at.with_timezone(&chrono::Local).date_naive() == today);
+    if done_today { Ok(None) } else { backup_now(store, dir, keep).map(Some) }
+}
+
+fn validate_backup_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && name.ends_with(".db")
+        && (name.starts_with(BACKUP_PREFIX) || name.starts_with(SAFETY_PREFIX));
+    if ok { Ok(()) } else { Err(CoreError::InvalidInput(format!("invalid backup name '{name}'"))) }
+}
+
+/// Opens a database file read-only and checks integrity and schema version.
+pub fn validate_backup_file(path: &Path) -> Result<()> {
+    let conn = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(CoreError::UnsupportedFormat(format!("backup is damaged: {check}")));
+    }
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 0 || version > SCHEMA_VERSION {
+        return Err(CoreError::UnsupportedFormat(format!("backup schema version {version} is not supported")));
+    }
+    Ok(())
+}
+
+/// Validates a backup and schedules it to be restored at next start.
+pub fn schedule_restore(paths: &DataPaths, file_name: &str) -> Result<RestoreScheduled> {
+    validate_backup_name(file_name)?;
+    let path = paths.backups_dir().join(file_name);
+    if !path.is_file() {
+        return Err(CoreError::not_found("backup", file_name));
+    }
+    validate_backup_file(&path)?;
+    std::fs::write(paths.restore_marker_path(), file_name)?;
+    Ok(RestoreScheduled { file_name: file_name.into(), restart_required: true })
+}
+
+/// Backup scheduled for restore, if any.
+pub fn pending_restore(paths: &DataPaths) -> Option<String> {
+    std::fs::read_to_string(paths.restore_marker_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Cancels a scheduled restore; returns whether one was pending.
+pub fn cancel_restore(paths: &DataPaths) -> Result<bool> {
+    match std::fs::remove_file(paths.restore_marker_path()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Performs a scheduled restore. Call at startup **before** opening the [`Store`].
+/// Returns the restored backup name. On error the current database is left in place and
+/// the marker is removed (so a bad backup cannot block startup forever).
+pub fn apply_pending_restore(paths: &DataPaths) -> Result<Option<String>> {
+    let Some(name) = pending_restore(paths) else { return Ok(None) };
+    let result = (|| -> Result<()> {
+        validate_backup_name(&name)?;
+        let backup = paths.backups_dir().join(&name);
+        validate_backup_file(&backup)?;
+        let db = paths.db_path();
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db)?;
+            vacuum_into(&conn, &unique_path(&paths.backups_dir(), SAFETY_PREFIX, now()))?;
+            drop(conn);
+        }
+        let staged = db.with_extension("db.restoring");
+        std::fs::copy(&backup, &staged)?;
+        for ext in ["db-wal", "db-shm"] {
+            let p = db.with_extension(ext);
+            if p.exists() {
+                std::fs::remove_file(p)?;
+            }
+        }
+        if db.exists() {
+            std::fs::remove_file(&db)?;
+        }
+        std::fs::rename(&staged, &db)?;
+        Ok(())
+    })();
+    cancel_restore(paths)?;
+    result.map(|()| Some(name))
+}
+
+// ---------------------------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------------------------
+
+fn csv_field(s: &str) -> String {
+    // Also neutralize spreadsheet formula injection.
+    let s = if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_owned() };
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
+}
+
+/// Activity entries as CSV (header + one row each, RFC 4180, UTF-8).
+pub fn activity_to_csv(entries: &[ActivityEntry]) -> String {
+    let mut out = String::from("ts,kind,tool,api_key,summary,ok,error,duration_ms,action_id\r\n");
+    for e in entries {
+        let row = [
+            crate::util::ts_to_sql(&e.ts),
+            e.kind.as_str().to_owned(),
+            e.tool.clone().unwrap_or_default(),
+            e.api_key_name.clone().unwrap_or_default(),
+            e.summary.clone(),
+            e.ok.to_string(),
+            e.error.clone().unwrap_or_default(),
+            e.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+            e.action_id.clone().unwrap_or_default(),
+        ];
+        out.push_str(&row.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::test_util::store;
+
+    fn populated() -> (Store, SecretVault) {
+        let s = store();
+        let v = SecretVault::with_key(s.clone(), [9u8; 32]).unwrap();
+        let tag = s.create_tag(&TagInput { name: "lavoro".into(), color: "#111".into(), description: None }).unwrap();
+        let mut ai = crate::store::test_inputs::mail_input("Lavoro");
+        ai.tag_ids = Some(vec![tag.id.clone()]);
+        let a = s.create_mail_account(&ai).unwrap();
+        v.put(&mail_secret_ref(&a.id), "imap-password").unwrap();
+        s.set_mail_account_secret_ref(&a.id, Some(&mail_secret_ref(&a.id))).unwrap();
+        let f = s.create_folder(&crate::store::test_inputs::folder_input("Docs")).unwrap();
+        s.set_tags_for_target(TagTargetKind::Tool, "mail_send", std::slice::from_ref(&tag.id)).unwrap();
+        s.update_tool_settings("mail_send", &ToolSettingsPatch { enabled: Some(false), approval: None }).unwrap();
+        let scopes = ApiKeyScopes { folders: Selector::Tags(vec![tag.id.clone()]), ..Default::default() };
+        s.create_api_key(&ApiKeyInput { name: "Claude".into(), scopes, note: None, expires_at: None }).unwrap();
+        s.create_auto_rule(&AutoRuleInput {
+            tool: "files_write".into(),
+            api_key_id: None,
+            resource_kind: Some(ResourceKind::Folder),
+            resource_id: Some(f.id.clone()),
+            note: None,
+            enabled: true,
+        })
+        .unwrap();
+        s.create_guideline(&GuidelineInput {
+            title: "Tono".into(),
+            body: "Sii cortese".into(),
+            scope: GuidelineScope::Tags,
+            enabled: true,
+            tag_ids: vec![tag.id],
+        })
+        .unwrap();
+        s.update_settings(&SettingsPatch { server_port: Some(9000), ..Default::default() }).unwrap();
+        s.set_auto_approve(AutoApprove::Forever).unwrap();
+        (s, v)
+    }
+
+    #[test]
+    fn export_without_secrets_and_round_trip_json() {
+        let (s, v) = populated();
+        let b = export_config(&s, Some(&v), None).unwrap();
+        assert!(b.secrets.is_none());
+        assert_eq!(b.settings.approval.auto_all_until, AutoApprove::Off, "runtime switch not exported");
+        assert_eq!(b.settings.server.port, 9000);
+        let json = bundle_to_json(&b).unwrap();
+        assert!(!json.contains("imap-password"));
+        assert_eq!(parse_bundle(&json).unwrap(), b);
+        assert!(parse_bundle("{\"app\":\"x\"}").is_err());
+        assert!(parse_bundle(&json.replace("\"format_version\": 1", "\"format_version\": 99")).is_err());
+    }
+
+    #[test]
+    fn merge_into_fresh_store_with_secrets() {
+        let (s, v) = populated();
+        let b = export_config(&s, Some(&v), Some("correct horse")).unwrap();
+        let json = bundle_to_json(&b).unwrap();
+        assert!(!json.contains("imap-password"));
+        assert_eq!(b.secrets.as_ref().unwrap().count, 1);
+
+        let t = store();
+        let tv = SecretVault::with_key(t.clone(), [3u8; 32]).unwrap();
+        let p = preview_import(&t, &b).unwrap();
+        assert!(p.has_secrets);
+        assert_eq!(p.counts.mail_accounts, 1);
+        // builtin tags and default categories exist in both: same ids -> update_existing
+        assert!(p.conflicts.iter().any(|c| c.kind == "tag" && c.resolution == ConflictResolution::UpdateExisting));
+
+        // wrong passphrase: error, nothing changed
+        assert!(matches!(
+            apply_import(&t, Some(&tv), &b, ImportMode::Merge, Some("wrong passphrase")),
+            Err(CoreError::WrongPassphrase)
+        ));
+        assert!(t.list_mail_accounts().unwrap().is_empty());
+
+        let r = apply_import(&t, Some(&tv), &b, ImportMode::Merge, Some("correct horse")).unwrap();
+        assert_eq!(r.counts.secrets, 1);
+        let a = &t.list_mail_accounts().unwrap()[0];
+        assert_eq!(tv.get(a.secret_ref.as_deref().unwrap()).unwrap().unwrap().as_str(), "imap-password");
+        assert_eq!(a.tag_ids.len(), 1);
+        assert_eq!(t.list_folders().unwrap().len(), 1);
+        assert_eq!(t.list_auto_rules().unwrap().len(), 1);
+        assert_eq!(t.list_guidelines().unwrap()[0].tag_ids.len(), 1);
+        assert!(!t.get_tool_settings("mail_send").unwrap().enabled);
+        assert_eq!(t.get_settings().unwrap().server.port, 9000);
+        assert_eq!(t.get_settings().unwrap().approval.auto_all_until, AutoApprove::Off);
+        // imported key hash still verifies the same plaintext: compare records
+        assert_eq!(t.list_api_key_records().unwrap(), s.list_api_key_records().unwrap());
+
+        // merging again is idempotent
+        apply_import(&t, Some(&tv), &b, ImportMode::Merge, Some("correct horse")).unwrap();
+        assert_eq!(t.list_mail_accounts().unwrap().len(), 1);
+        assert_eq!(t.list_taggings().unwrap(), s.list_taggings().unwrap());
+    }
+
+    #[test]
+    fn merge_remaps_tags_by_name() {
+        let (s, v) = populated();
+        let b = export_config(&s, Some(&v), None).unwrap();
+        let t = store();
+        let local = t.create_tag(&TagInput { name: "Lavoro".into(), color: "#222".into(), description: None }).unwrap();
+        let p = preview_import(&t, &b).unwrap();
+        assert!(p.conflicts.iter().any(|c| c.kind == "tag" && c.resolution == ConflictResolution::MergeByName));
+        let r = apply_import(&t, None, &b, ImportMode::Merge, None).unwrap();
+        assert_eq!(r.counts.secrets, 0);
+        let a = &t.list_mail_accounts().unwrap()[0];
+        assert_eq!(a.tag_ids, vec![local.id.clone()], "remapped onto the existing tag");
+        assert_eq!(a.secret_ref, None, "dangling secret ref cleared");
+        assert_eq!(t.list_tags().unwrap().len(), 4);
+        match &t.list_api_keys().unwrap()[0].scopes.folders {
+            Selector::Tags(ids) => assert_eq!(ids, &vec![local.id.clone()]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replace_keeps_history_and_matching_secrets() {
+        let (s, v) = populated();
+        let b = export_config(&s, Some(&v), None).unwrap();
+        // local changes after export
+        let extra = s.create_tag(&TagInput { name: "extra".into(), color: "#333".into(), description: None }).unwrap();
+        s.create_mail_account(&crate::store::test_inputs::mail_input("Altro")).unwrap();
+        v.put("mail:orphan", "x").unwrap();
+        s.insert_activity(&NewActivity {
+            api_key_id: None,
+            api_key_name: None,
+            kind: ActivityKind::System,
+            tool: None,
+            summary: "start".into(),
+            ok: true,
+            error: None,
+            duration_ms: None,
+            action_id: None,
+        })
+        .unwrap();
+
+        let r = apply_import(&s, Some(&v), &b, ImportMode::Replace, None).unwrap();
+        assert_eq!(r.mode, ImportMode::Replace);
+        assert_eq!(s.list_mail_accounts().unwrap().len(), 1);
+        assert!(s.get_tag(&extra.id).is_err());
+        assert!(s.list_tags().unwrap().iter().filter(|t| t.builtin).count() == 3);
+        assert_eq!(s.list_activity(&ActivityFilter::default()).unwrap().total, 1, "history kept");
+        // the account's own secret survives (same id), the orphan is gone
+        let a = &s.list_mail_accounts().unwrap()[0];
+        assert_eq!(v.get(a.secret_ref.as_deref().unwrap()).unwrap().unwrap().as_str(), "imap-password");
+        assert!(v.get("mail:orphan").unwrap().is_none());
+        // vault still opens with the same key (canary kept)
+        assert!(SecretVault::with_key(s, [9u8; 32]).is_ok());
+    }
+
+    #[test]
+    fn secrets_need_passphrase_and_vault() {
+        let (s, v) = populated();
+        assert!(export_config(&s, None, Some("long enough")).is_err());
+        assert!(export_config(&s, Some(&v), Some("short")).is_err());
+        let b = export_config(&s, Some(&v), Some("long enough")).unwrap();
+        let t = store();
+        let r = apply_import(&t, None, &b, ImportMode::Merge, None).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("no passphrase")));
+        // tampered ciphertext is reported as wrong passphrase
+        let mut bad = b.clone();
+        if let Some(sec) = bad.secrets.as_mut() {
+            sec.ciphertext = b64_encode(b"garbage-garbage-garbage");
+        }
+        let tv = SecretVault::with_key(t.clone(), [1u8; 32]).unwrap();
+        assert!(matches!(
+            apply_import(&t, Some(&tv), &bad, ImportMode::Merge, Some("long enough")),
+            Err(CoreError::WrongPassphrase)
+        ));
+        // hostile KDF params are refused
+        let mut hostile = b;
+        if let Some(sec) = hostile.secrets.as_mut() {
+            sec.kdf.m_cost = u32::MAX;
+        }
+        assert!(matches!(
+            apply_import(&t, Some(&tv), &hostile, ImportMode::Merge, Some("long enough")),
+            Err(CoreError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn write_and_read_file() {
+        let (s, v) = populated();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.flusso.json");
+        let b = export_config(&s, Some(&v), None).unwrap();
+        write_bundle(&path, &b).unwrap();
+        assert_eq!(read_bundle(&path).unwrap(), b);
+    }
+
+    #[test]
+    fn backup_rotation_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let s = Store::open(paths.db_path()).unwrap();
+        s.create_tag(&TagInput { name: "before".into(), color: "#111".into(), description: None }).unwrap();
+
+        let first = backup_now(&s, &paths.backups_dir(), 3).unwrap();
+        assert!(first.file_name.starts_with("flusso-") && first.size_bytes > 0);
+        for _ in 0..4 {
+            backup_now(&s, &paths.backups_dir(), 3).unwrap();
+        }
+        let list = list_backups(&paths.backups_dir()).unwrap();
+        assert_eq!(list.len(), 3, "rotation keeps 3");
+        assert!(!list.iter().any(|b| b.file_name == first.file_name), "oldest removed");
+        assert!(backup_if_due(&s, &paths.backups_dir(), 3).unwrap().is_none(), "already one today");
+
+        // change data, then restore the newest backup
+        s.create_tag(&TagInput { name: "after".into(), color: "#111".into(), description: None }).unwrap();
+        let target = list[0].file_name.clone();
+        assert!(schedule_restore(&paths, "../evil.db").is_err());
+        assert!(schedule_restore(&paths, "flusso-20000101-000000.db").is_err());
+        schedule_restore(&paths, &target).unwrap();
+        assert_eq!(pending_restore(&paths), Some(target.clone()));
+        drop(s);
+
+        assert_eq!(apply_pending_restore(&paths).unwrap(), Some(target));
+        assert!(pending_restore(&paths).is_none());
+        let s = Store::open(paths.db_path()).unwrap();
+        assert!(s.find_tag_by_name("before").unwrap().is_some());
+        assert!(s.find_tag_by_name("after").unwrap().is_none());
+        let safety: Vec<_> =
+            list_backups(&paths.backups_dir()).unwrap().into_iter().filter(|b| b.safety_copy).collect();
+        assert_eq!(safety.len(), 1);
+        // the safety copy has the "after" state
+        let safety_store = Store::open(paths.backups_dir().join(&safety[0].file_name)).unwrap();
+        assert!(safety_store.find_tag_by_name("after").unwrap().is_some());
+        assert_eq!(apply_pending_restore(&paths).unwrap(), None);
+    }
+
+    #[test]
+    fn restore_of_damaged_backup_is_refused_and_marker_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        paths.ensure().unwrap();
+        std::fs::write(paths.backups_dir().join("flusso-20260101-000000.db"), b"not a database").unwrap();
+        assert!(schedule_restore(&paths, "flusso-20260101-000000.db").is_err());
+        std::fs::write(paths.restore_marker_path(), "flusso-20260101-000000.db").unwrap();
+        assert!(apply_pending_restore(&paths).is_err());
+        assert!(pending_restore(&paths).is_none());
+    }
+
+    #[test]
+    fn csv_export() {
+        let e = ActivityEntry {
+            id: "1".into(),
+            ts: now(),
+            api_key_id: None,
+            api_key_name: Some("Claude".into()),
+            kind: ActivityKind::Read,
+            tool: Some("mail_search".into()),
+            summary: "Cerca \"fattura\", 2026".into(),
+            ok: true,
+            error: Some("=HYPERLINK()".into()),
+            duration_ms: Some(5),
+            action_id: None,
+        };
+        let csv = activity_to_csv(&[e]);
+        assert!(csv.starts_with("ts,kind,"));
+        assert!(csv.contains("\"Cerca \"\"fattura\"\", 2026\""));
+        assert!(csv.contains(",'=HYPERLINK(),"));
+    }
+}

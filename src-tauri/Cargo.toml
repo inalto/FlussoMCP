@@ -1,0 +1,47 @@
+[package]
+name = "flusso-desktop"
+description = "FlussoMCP desktop app: Tauri shell wiring the approval queue, the MCP server, tray and notifications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+default-run = "flussomcp"
+
+[lib]
+name = "flusso_desktop"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "flussomcp"
+path = "src/main.rs"
+
+[dependencies]
+flusso-core.workspace = true
+flusso-engine.workspace = true
+flusso-files.workspace = true
+flusso-mail.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dev-dependencies]
+tempfile.workspace = true
+regex = "1.13.2"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"

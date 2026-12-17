@@ -1,0 +1,299 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowRight, Columns2, FileWarning, Paperclip, Rows3, WrapText } from "lucide-react";
+import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
+import { formatBytes } from "@/lib/format";
+import { useLocalPref } from "@/lib/hooks";
+import type { ActionPreview, EmailPreview, FilePreview, MailAddress, OperationPreview } from "@/lib/api/types";
+import { Badge, DiffStat, DiffView, IconButton, SegmentedControl, parseUnifiedDiff } from "@/components/ui";
+
+export function PreviewView({ preview }: { preview: ActionPreview }) {
+  switch (preview.type) {
+    case "email":
+      return <EmailPreviewView preview={preview} />;
+    case "file":
+      return <FilePreviewView preview={preview} />;
+    case "operation":
+      return <OperationPreviewView preview={preview} />;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Email
+// ---------------------------------------------------------------------------------------------
+
+function addr(a: MailAddress): string {
+  return a.name ? `${a.name} <${a.email}>` : a.email;
+}
+
+function AddressList({ list }: { list: MailAddress[] }) {
+  return (
+    <span className="flex min-w-0 flex-wrap gap-x-1 gap-y-0.5">
+      {list.map((a, i) => (
+        <span key={`${a.email}-${i}`} className="min-w-0" title={addr(a)}>
+          {a.name ? (
+            <>
+              <span className="font-medium text-fg">{a.name}</span> <span className="text-fg-subtle">&lt;{a.email}&gt;</span>
+            </>
+          ) : (
+            <span className="font-medium text-fg">{a.email}</span>
+          )}
+          {i < list.length - 1 ? <span className="text-fg-subtle">,</span> : null}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/** Text body: quoted lines (">") and the reply header are styled like a mail client. */
+function TextBody({ text }: { text: string }) {
+  const blocks = useMemo(() => {
+    const lines = text.split("\n");
+    const out: { quote: boolean; lines: string[] }[] = [];
+    for (const line of lines) {
+      const quote = line.startsWith(">");
+      const last = out[out.length - 1];
+      if (last && last.quote === quote) last.lines.push(line);
+      else out.push({ quote, lines: [line] });
+    }
+    return out;
+  }, [text]);
+  return (
+    <div className="selectable text-[14px] leading-[1.6] break-words whitespace-pre-wrap text-fg">
+      {blocks.map((b, i) =>
+        b.quote ? (
+          <blockquote key={i} className="my-1 border-l-2 border-border-strong pl-3 text-fg-subtle">
+            {b.lines.map((l) => l.replace(/^>\s?/, "")).join("\n")}
+          </blockquote>
+        ) : (
+          <span key={i}>{b.lines.join("\n")}{i < blocks.length - 1 ? "\n" : ""}</span>
+        ),
+      )}
+    </div>
+  );
+}
+
+/** Sanitized HTML from the backend, isolated in a sandboxed iframe (no scripts, no network). */
+function HtmlBody({ html }: { html: string }) {
+  const ref = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(160);
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>body{margin:0;font:14px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;color:#1c232e;background:#fff;word-wrap:break-word}img{max-width:100%;height:auto}blockquote{border-left:2px solid #cdd3db;margin:4px 0;padding-left:12px;color:#5b6573}a{color:#0b6e79}</style></head><body>${html}</body></html>`;
+  useEffect(() => {
+    const frame = ref.current;
+    if (!frame) return;
+    const measure = () => {
+      const h = frame.contentDocument?.documentElement.scrollHeight;
+      if (h) setHeight(Math.min(Math.max(h + 4, 80), 2000));
+    };
+    frame.addEventListener("load", measure);
+    return () => frame.removeEventListener("load", measure);
+  }, [html]);
+  return (
+    <iframe
+      ref={ref}
+      title="email"
+      sandbox="allow-same-origin"
+      srcDoc={doc}
+      style={{ height }}
+      className="w-full rounded-md border-0 bg-white"
+    />
+  );
+}
+
+export function EmailPreviewView({ preview }: { preview: EmailPreview }) {
+  const { t, language } = useT();
+  const rows: [string, MailAddress[]][] = [
+    [t("email.to"), preview.to],
+    [t("email.cc"), preview.cc],
+    [t("email.bcc"), preview.bcc],
+  ];
+  const [showHtml, setShowHtml] = useState(true);
+  return (
+    <article className="overflow-hidden rounded-xl border border-border bg-surface shadow-xs">
+      <header className="border-b border-border bg-surface-2 px-5 pt-4 pb-3.5">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <Badge tone={preview.mode === "draft" ? "neutral" : "primary"} size="sm">
+            {t(`email.mode.${preview.mode}`)}
+          </Badge>
+          <span className="truncate text-xs text-fg-subtle">{preview.account_label}</span>
+        </div>
+        <h3 className="selectable font-sans text-lg font-semibold break-words text-fg">{preview.subject || <span className="text-fg-subtle italic">{t("email.noSubject")}</span>}</h3>
+        {preview.original_subject && preview.mode !== "new" ? (
+          <p className="mt-0.5 text-xs text-fg-subtle">
+            {t("email.inReplyTo")} «{preview.original_subject}»
+          </p>
+        ) : null}
+        <dl className="mt-3 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-sm">
+          <dt className="text-fg-subtle">{t("email.from")}</dt>
+          <dd className="min-w-0 selectable">
+            <AddressList list={[preview.from]} />
+          </dd>
+          {rows
+            .filter(([, list]) => list.length > 0)
+            .map(([label, list]) => (
+              <div key={label} className="contents">
+                <dt className="text-fg-subtle">{label}</dt>
+                <dd className="min-w-0 selectable">
+                  <AddressList list={list} />
+                </dd>
+              </div>
+            ))}
+        </dl>
+      </header>
+      <div className="px-5 py-4">
+        {preview.body_html ? (
+          <>
+            <div className="mb-2 flex justify-end">
+              <SegmentedControl
+                size="sm"
+                aria-label={t("email.format")}
+                value={showHtml ? "html" : "text"}
+                onValueChange={(v) => setShowHtml(v === "html")}
+                options={[
+                  { value: "html", label: "HTML" },
+                  { value: "text", label: t("email.plainText") },
+                ]}
+              />
+            </div>
+            {showHtml ? <HtmlBody html={preview.body_html} /> : <TextBody text={preview.body_text} />}
+          </>
+        ) : (
+          <TextBody text={preview.body_text} />
+        )}
+      </div>
+      {preview.attachments.length > 0 ? (
+        <footer className="flex flex-wrap gap-2 border-t border-border px-5 py-3">
+          {preview.attachments.map((a) => (
+            <span key={a.filename} className="inline-flex max-w-full items-center gap-2 rounded-md border border-border bg-surface-2 px-2.5 py-1.5 text-sm">
+              <Paperclip className="size-3.5 shrink-0 text-fg-subtle" />
+              <span className="truncate font-medium text-fg">{a.filename}</span>
+              {a.size !== null ? <span className="shrink-0 text-xs text-fg-subtle">{formatBytes(a.size, language)}</span> : null}
+            </span>
+          ))}
+        </footer>
+      ) : null}
+    </article>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// File
+// ---------------------------------------------------------------------------------------------
+
+export function FilePreviewView({ preview }: { preview: FilePreview }) {
+  const { t, language } = useT();
+  const [mode, setMode] = useLocalPref<"unified" | "split">("diffMode", "unified");
+  const [wrap, setWrap] = useLocalPref<boolean>("diffWrap", false);
+  const stats = useMemo(() => (preview.diff ? parseUnifiedDiff(preview.diff) : null), [preview.diff]);
+  const slash = preview.path.lastIndexOf("/");
+  const dir = slash >= 0 ? preview.path.slice(0, slash + 1) : "";
+  const name = slash >= 0 ? preview.path.slice(slash + 1) : preview.path;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-border bg-surface px-4 py-3 shadow-xs">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <Badge tone={preview.operation === "create" ? "success" : "pending"} size="sm">
+              {preview.operation === "create" ? t("file.create") : t("file.overwrite")}
+            </Badge>
+            <span className="truncate text-xs text-fg-subtle">{preview.folder_label}</span>
+          </div>
+          <div className="selectable mt-1 truncate font-mono text-base" title={preview.path}>
+            <span className="text-fg-subtle">{dir}</span>
+            <span className="font-semibold text-fg">{name}</span>
+          </div>
+        </div>
+        <div className="flex items-center gap-3 text-sm text-fg-subtle">
+          {stats ? <DiffStat additions={stats.additions} deletions={stats.deletions} /> : null}
+          <span className="flex items-center gap-1 tabular">
+            {preview.old_size !== null ? (
+              <>
+                {formatBytes(preview.old_size, language)}
+                <ArrowRight className="size-3" />
+              </>
+            ) : null}
+            {formatBytes(preview.new_size, language)}
+          </span>
+        </div>
+      </div>
+
+      {preview.is_binary || preview.diff === null ? (
+        <div className="flex items-center gap-3 rounded-xl border border-border bg-surface-2 px-4 py-6 text-base text-fg-muted">
+          <FileWarning className="size-5 text-fg-subtle" />
+          {t("file.binary")}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium text-fg-muted">{t("file.changes")}</span>
+            <div className="ml-auto flex items-center gap-1">
+              <IconButton size="sm" label={wrap ? t("file.noWrap") : t("file.wrap")} icon={<WrapText />} variant={wrap ? "secondary" : "ghost"} onClick={() => setWrap(!wrap)} />
+              <SegmentedControl
+                size="sm"
+                aria-label={t("file.viewMode")}
+                value={mode}
+                onValueChange={setMode}
+                options={[
+                  { value: "unified", label: t("file.unified"), icon: <Rows3 /> },
+                  { value: "split", label: t("file.split"), icon: <Columns2 /> },
+                ]}
+              />
+            </div>
+          </div>
+          <DiffView diff={preview.diff} mode={mode} wrap={wrap} />
+          {preview.truncated ? <p className="text-sm text-fg-subtle">{t("file.truncated")}</p> : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Operation (move, delete, mkdir, flags…)
+// ---------------------------------------------------------------------------------------------
+
+export function OperationPreviewView({ preview }: { preview: OperationPreview }) {
+  const { t, tn } = useT();
+  return (
+    <div
+      className={cn(
+        "overflow-hidden rounded-xl border bg-surface shadow-xs",
+        preview.destructive ? "border-danger/40" : "border-border",
+      )}
+    >
+      <header className={cn("flex items-center gap-2.5 border-b px-5 py-3", preview.destructive ? "border-danger/30 bg-danger-soft" : "border-border bg-surface-2")}>
+        {preview.destructive ? <AlertTriangle className="size-4 shrink-0 text-danger-fg" /> : null}
+        <h3 className={cn("font-display text-md font-bold", preview.destructive ? "text-danger-fg" : "text-fg")}>{preview.title}</h3>
+        {preview.destructive ? (
+          <Badge tone="danger" size="sm" className="ml-auto">
+            {t("operation.destructive")}
+          </Badge>
+        ) : null}
+      </header>
+      {preview.fields.length > 0 ? (
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-2 px-5 py-4 text-base">
+          {preview.fields.map((f, i) => (
+            <div key={`${f.label}-${i}`} className="contents">
+              <dt className="text-fg-subtle">{f.label}</dt>
+              <dd className={cn("selectable min-w-0 break-words text-fg", f.mono && "font-mono text-sm leading-5")}>{f.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+      {preview.items.length > 0 ? (
+        <div className="border-t border-border px-5 py-3">
+          <div className="mb-2 text-xs font-semibold tracking-wide text-fg-subtle uppercase">{tn("operation.items", preview.items.length)}</div>
+          <ul className="flex flex-col gap-1">
+            {preview.items.map((item, i) => (
+              <li key={i} className="selectable flex items-start gap-2 text-base text-fg">
+                <span className={cn("mt-2 size-1.5 shrink-0 rounded-full", preview.destructive ? "bg-danger" : "bg-fg-faint")} />
+                <span className="min-w-0 break-words">{item}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}

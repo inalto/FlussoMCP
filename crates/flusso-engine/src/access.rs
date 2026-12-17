@@ -1,0 +1,257 @@
+//! Who may see and use what: tool visibility for a key (scopes, tag filter, tool policy) and
+//! resolution of mail accounts / folders with scope enforcement.
+
+use std::collections::{BTreeSet, HashMap};
+
+use flusso_core::models::{
+    ApiKey, ApiKeyScopes, Folder, KeyApproval, MailAccount, Selector, TagTargetKind, ToolApproval, ToolInfo, ToolKind,
+    ToolSettings,
+};
+use flusso_core::{Result, Store, now};
+
+use crate::catalog::{self, ToolDef};
+use crate::error::ToolError;
+
+/// Who is calling and with which optional topic filter.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub key: ApiKey,
+    /// Tag ids from `?tags=` (`None` = no filter). An empty list means "only system tools".
+    pub tag_filter: Option<Vec<String>>,
+}
+
+impl CallContext {
+    pub fn new(key: ApiKey) -> Self {
+        Self { key, tag_filter: None }
+    }
+
+    pub fn with_tag_filter(key: ApiKey, tag_ids: Option<Vec<String>>) -> Self {
+        Self { key, tag_filter: tag_ids }
+    }
+}
+
+/// A synthetic key that sees everything (guideline previews without a key).
+pub fn unrestricted_key() -> ApiKey {
+    ApiKey {
+        id: "preview".into(),
+        name: "Anteprima".into(),
+        prefix: String::new(),
+        scopes: ApiKeyScopes {
+            tools: Selector::All,
+            mail_accounts: Selector::All,
+            folders: Selector::All,
+            allow_execute: true,
+            approval: KeyApproval::Inherit,
+        },
+        note: None,
+        expires_at: None,
+        last_used_at: None,
+        revoked_at: None,
+        created_at: now(),
+    }
+}
+
+/// A catalog tool with its stored settings and effective tags.
+#[derive(Debug, Clone)]
+pub struct ToolView {
+    pub def: &'static ToolDef,
+    pub settings: ToolSettings,
+    pub tag_ids: Vec<String>,
+}
+
+impl ToolView {
+    pub fn info(&self) -> ToolInfo {
+        ToolInfo {
+            name: self.def.name.to_owned(),
+            title: self.def.title.to_owned(),
+            description: self.def.description.clone(),
+            kind: self.def.kind,
+            system: self.def.is_system(),
+            enabled: self.def.is_system() || self.settings.enabled,
+            approval: if self.def.is_execute() { self.settings.approval } else { ToolApproval::Ask },
+            tag_ids: self.tag_ids.clone(),
+            input_schema: self.def.input_schema.clone(),
+        }
+    }
+}
+
+/// Every catalog tool with settings and tags from the store. A tool never registered gets
+/// default settings and its default tags.
+pub fn load_tool_views(store: &Store) -> Result<Vec<ToolView>> {
+    let settings: HashMap<String, ToolSettings> =
+        store.list_tool_settings()?.into_iter().map(|s| (s.tool.clone(), s)).collect();
+    let tags = store.tag_map(TagTargetKind::Tool)?;
+    Ok(catalog::catalog()
+        .iter()
+        .map(|def| {
+            let registered = settings.get(def.name);
+            ToolView {
+                def,
+                settings: registered.cloned().unwrap_or_else(|| ToolSettings::default_for(def.name)),
+                tag_ids: match (registered, tags.get(def.name)) {
+                    (_, Some(t)) => t.clone(),
+                    (Some(_), None) => Vec::new(),
+                    (None, None) => def.default_tag_ids.iter().map(|s| (*s).to_owned()).collect(),
+                },
+            }
+        })
+        .collect())
+}
+
+/// Whether a key may use a tool, and why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    /// Out of the key's scope or of the `?tags=` filter: behaves as an unknown tool.
+    Hidden,
+    Disabled,
+    Blocked,
+    /// Executive tool and the key has `allow_execute = false`.
+    ReadOnlyKey,
+}
+
+impl Availability {
+    pub fn denial_message(self, tool: &str) -> Option<String> {
+        match self {
+            Self::Available | Self::Hidden => None,
+            Self::Disabled => Some(format!("The tool {tool} has been disabled by the user.")),
+            Self::Blocked => Some(format!("The user has blocked the tool {tool}: it cannot be used.")),
+            Self::ReadOnlyKey => {
+                Some(format!("This API key is read only: executive tools such as {tool} are not allowed."))
+            }
+        }
+    }
+}
+
+pub fn availability(view: &ToolView, ctx: &CallContext) -> Availability {
+    if view.def.is_system() {
+        // System tools are always visible and cannot be disabled (DESIGN section 4).
+        return Availability::Available;
+    }
+    let scopes = &ctx.key.scopes;
+    if !scopes.tools.matches(view.def.name, &view.tag_ids) {
+        return Availability::Hidden;
+    }
+    if let Some(filter) = &ctx.tag_filter
+        && !view.tag_ids.iter().any(|t| filter.contains(t))
+    {
+        return Availability::Hidden;
+    }
+    if !view.settings.enabled {
+        return Availability::Disabled;
+    }
+    if view.def.kind == ToolKind::Execute {
+        if view.settings.approval == ToolApproval::Block {
+            return Availability::Blocked;
+        }
+        if !scopes.allow_execute {
+            return Availability::ReadOnlyKey;
+        }
+    }
+    Availability::Available
+}
+
+/// Tools the key can list and call.
+pub fn visible_tools(store: &Store, ctx: &CallContext) -> Result<Vec<ToolView>> {
+    Ok(load_tool_views(store)?.into_iter().filter(|v| availability(v, ctx) == Availability::Available).collect())
+}
+
+/// Mail accounts visible to a key (enabled and in scope).
+pub fn visible_accounts(store: &Store, key: &ApiKey) -> Result<Vec<MailAccount>> {
+    Ok(store
+        .list_mail_accounts()?
+        .into_iter()
+        .filter(|a| a.enabled && key.scopes.mail_accounts.matches(&a.id, &a.tag_ids))
+        .collect())
+}
+
+/// Folders visible to a key (enabled and in scope).
+pub fn visible_folders(store: &Store, key: &ApiKey) -> Result<Vec<Folder>> {
+    Ok(store
+        .list_folders()?
+        .into_iter()
+        .filter(|f| f.enabled && key.scopes.folders.matches(&f.id, &f.tag_ids))
+        .collect())
+}
+
+/// Tags "visible" to a key: tags of its visible tools, plus those of its accounts / folders
+/// when it has mail / file tools. With a `?tags=` filter, only the filtered ones (+ `sistema`).
+pub fn visible_tag_ids(store: &Store, ctx: &CallContext, tools: &[ToolView]) -> Result<Vec<String>> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut has_mail = false;
+    let mut has_files = false;
+    for t in tools {
+        set.extend(t.tag_ids.iter().cloned());
+        has_mail |= t.def.name.starts_with("mail_");
+        has_files |= t.def.name.starts_with("files_");
+    }
+    if has_mail {
+        for a in visible_accounts(store, &ctx.key)? {
+            set.extend(a.tag_ids);
+        }
+    }
+    if has_files {
+        for f in visible_folders(store, &ctx.key)? {
+            set.extend(f.tag_ids);
+        }
+    }
+    if let Some(filter) = &ctx.tag_filter {
+        let system_tags: BTreeSet<String> =
+            tools.iter().filter(|t| t.def.is_system()).flat_map(|t| t.tag_ids.iter().cloned()).collect();
+        set.retain(|t| filter.contains(t) || system_tags.contains(t));
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Finds a mail account by id, name or address and enforces enabled + key scope.
+pub fn resolve_account(store: &Store, key: &ApiKey, input: &str) -> std::result::Result<MailAccount, ToolError> {
+    let needle = input.trim();
+    let accounts = store.list_mail_accounts()?;
+    let found = accounts
+        .iter()
+        .find(|a| a.id == needle)
+        .or_else(|| accounts.iter().find(|a| a.name.eq_ignore_ascii_case(needle)))
+        .or_else(|| accounts.iter().find(|a| a.email.eq_ignore_ascii_case(needle)));
+    let not_found = || {
+        ToolError::not_found(format!(
+            "mail account '{needle}' not found or not accessible with this API key (see mail_list_accounts)"
+        ))
+    };
+    let account = found.ok_or_else(not_found)?;
+    if !key.scopes.mail_accounts.matches(&account.id, &account.tag_ids) {
+        return Err(not_found());
+    }
+    if !account.enabled {
+        return Err(ToolError::denied(format!("the mail account '{}' is disabled by the user", account.name)));
+    }
+    Ok(account.clone())
+}
+
+/// Finds a folder by id or name and enforces enabled + key scope (+ write access).
+pub fn resolve_folder(
+    store: &Store,
+    key: &ApiKey,
+    input: &str,
+    need_write: bool,
+) -> std::result::Result<Folder, ToolError> {
+    let needle = input.trim();
+    let not_found = || {
+        ToolError::not_found(format!(
+            "folder '{needle}' not found or not accessible with this API key (see files_list_roots)"
+        ))
+    };
+    let folder = store.find_folder(needle)?.ok_or_else(not_found)?;
+    if !key.scopes.folders.matches(&folder.id, &folder.tag_ids) {
+        return Err(not_found());
+    }
+    if !folder.enabled {
+        return Err(ToolError::denied(format!("the folder '{}' is disabled by the user", folder.name)));
+    }
+    if need_write && !folder.is_writable() {
+        return Err(ToolError::Backend(flusso_core::BackendError::ReadOnly(format!(
+            "the folder '{}' is read only: writing, moving and deleting are not allowed",
+            folder.name
+        ))));
+    }
+    Ok(folder)
+}

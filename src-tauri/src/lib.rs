@@ -1,0 +1,258 @@
+//! # flusso-desktop
+//!
+//! The FlussoMCP desktop shell (Tauri 2). It wires `flusso-core` (store, vault, config),
+//! the mail and storage backends and the `flusso-engine` (approval queue + MCP HTTP server)
+//! together, exposes every command of `src/lib/api/commands.ts` to the webview, forwards the
+//! core events, and owns the tray, notifications and single-instance behaviour.
+//!
+//! Startup (see `docs/CONTRACTS.md` section 4): data dir -> pending restore -> store ->
+//! vault (recovery dialog on a master-key problem) -> engine (stale actions failed, overdue
+//! expired, housekeeping) -> MCP server per settings (a bind error such as "port in use" is
+//! kept in the status and shown by the UI; the app still opens) -> daily auto-backup.
+
+pub mod commands;
+pub mod error;
+mod events;
+mod logging;
+pub mod state;
+mod tray;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use flusso_core::{CoreError, DataPaths, EventBus, SecretVault, Store, config};
+use flusso_engine::Engine;
+use flusso_files::FilesBackend;
+use flusso_mail::ImapSmtpBackend;
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+pub use commands::COMMAND_NAMES;
+use error::CmdError;
+use state::{AppState, Core};
+
+/// Longest wait for the MCP server to stop when quitting.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum StartupFailure {
+    /// The vault master key is missing or does not match the stored secrets.
+    MasterKey {
+        store: Store,
+        paths: DataPaths,
+        detail: String,
+    },
+    Fatal(CmdError),
+}
+
+impl From<CoreError> for StartupFailure {
+    fn from(e: CoreError) -> Self {
+        Self::Fatal(e.into())
+    }
+}
+
+/// Opens everything and starts the MCP server. Server bind errors are not fatal.
+async fn startup() -> Result<Core, StartupFailure> {
+    let paths = DataPaths::resolve()?;
+    paths.ensure()?;
+    logging::init(&paths.logs_dir());
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), data_dir = %paths.root.display(), "FlussoMCP starting");
+
+    match config::apply_pending_restore(&paths) {
+        Ok(Some(name)) => tracing::info!(backup = %name, "backup restored"),
+        Ok(None) => {}
+        Err(e) => tracing::error!(error = %e, "scheduled restore failed; keeping the current database"),
+    }
+
+    let store = Store::open(paths.db_path())?;
+    let vault = match SecretVault::open(store.clone(), &paths) {
+        Ok(v) => v,
+        Err(CoreError::MasterKey(detail)) => return Err(StartupFailure::MasterKey { store, paths, detail }),
+        Err(e) => return Err(e.into()),
+    };
+
+    let bus = EventBus::default();
+    let engine =
+        Engine::new(store.clone(), vault.clone(), Arc::new(ImapSmtpBackend::new()), Arc::new(FilesBackend::new()), bus);
+    // First start also fails actions interrupted by a crash, expires overdue ones and starts
+    // the housekeeping loop. A bind failure is reflected in `engine.status()`.
+    if let Err(e) = engine.start().await {
+        tracing::error!(error = %e, "MCP server not started");
+    }
+    Ok(Core::new(paths, store, vault, engine))
+}
+
+/// Daily automatic backup with rotation (off the UI thread).
+fn spawn_auto_backup(core: Arc<Core>) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(settings) = core.store.get_settings() else { return };
+        if !settings.backup.auto {
+            return;
+        }
+        let store = core.store.clone();
+        let dir = core.paths.backups_dir();
+        let keep = settings.backup.keep;
+        match tokio::task::spawn_blocking(move || config::backup_if_due(&store, &dir, keep)).await {
+            Ok(Ok(Some(b))) => tracing::info!(file = %b.file_name, "automatic backup created"),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "automatic backup failed"),
+            Err(e) => tracing::warn!(error = %e, "automatic backup task failed"),
+        }
+    });
+}
+
+fn setup(app: &mut tauri::App) {
+    let handle = app.handle().clone();
+    match tauri::async_runtime::block_on(startup()) {
+        Ok(core) => {
+            let core = Arc::new(core);
+            app.manage(AppState::ready_arc(core.clone()));
+            let settings = core.store.get_settings().unwrap_or_default();
+            let pending = core.store.action_counts().map(|c| c.pending).unwrap_or(0);
+            match tray::Tray::build(&handle, pending, settings.server.paused, settings.ui.language) {
+                Ok(t) => {
+                    app.manage(t);
+                }
+                Err(e) => tracing::error!(error = %e, "cannot create the tray icon"),
+            }
+            events::spawn_forwarder(handle.clone(), core.clone());
+            core.engine.publish_queue_changed();
+            spawn_auto_backup(core);
+        }
+        Err(StartupFailure::MasterKey { store, paths, detail }) => {
+            tracing::error!(error = %detail, "vault master key problem");
+            app.manage(AppState::failed(CoreError::MasterKey(detail).into()));
+            hide_main(&handle);
+            let app2 = handle.clone();
+            handle
+                .dialog()
+                .message(
+                    "La chiave principale che protegge le password salvate non è disponibile o non \
+                     corrisponde (per esempio dopo aver copiato i dati su un altro computer).\n\n\
+                     Puoi reimpostarla: la configurazione resta, ma le password di account email e \
+                     cartelle remote andranno inserite di nuovo.\n\nIn alternativa esci e ripristina \
+                     il portachiavi di sistema o il file master.key.",
+                )
+                .title("FlussoMCP: segreti non accessibili")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("Reimposta i segreti".into(), "Esci".into()))
+                .show(move |reset| {
+                    if !reset {
+                        app2.exit(1);
+                        return;
+                    }
+                    match SecretVault::reset_master_key(store, &paths) {
+                        Ok(_) => {
+                            tracing::warn!("vault master key reset by the user");
+                            app2.restart();
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "vault reset failed");
+                            fatal_dialog(&app2, &CmdError::from(e));
+                        }
+                    }
+                });
+        }
+        Err(StartupFailure::Fatal(e)) => {
+            tracing::error!(error = %e, "startup failed");
+            app.manage(AppState::failed(e.clone()));
+            hide_main(&handle);
+            fatal_dialog(&handle, &e);
+        }
+    }
+}
+
+fn hide_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+fn fatal_dialog(app: &AppHandle, e: &CmdError) {
+    let app2 = app.clone();
+    app.dialog()
+        .message(format!("FlussoMCP non può partire.\n\n{}", e.message()))
+        .title("FlussoMCP")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCustom("Esci".into()))
+        .show(move |_| app2.exit(1));
+}
+
+/// Tray "Pausa / Riprendi".
+pub(crate) fn toggle_pause(app: &AppHandle) {
+    let Some(core) = app.try_state::<AppState>().and_then(|s| s.try_core()) else { return };
+    let paused = core.store.get_settings().map(|s| s.server.paused).unwrap_or(false);
+    if let Err(e) = core.engine.set_paused(!paused) {
+        tracing::warn!(error = %e, "cannot toggle pause from the tray");
+    }
+}
+
+/// Stops the MCP server (bounded) and exits.
+pub(crate) fn quit(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        stop_engine(&app).await;
+        app.exit(0);
+    });
+}
+
+async fn stop_engine(app: &AppHandle) {
+    if let Some(core) = app.try_state::<AppState>().and_then(|s| s.try_core())
+        && tokio::time::timeout(STOP_TIMEOUT, core.engine.stop()).await.is_err()
+    {
+        tracing::warn!("MCP server did not stop in time");
+    }
+}
+
+fn close_to_tray(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|s| s.try_core())
+        .and_then(|c| c.store.get_settings().ok())
+        .is_some_and(|s| s.app.close_to_tray)
+        && app.try_state::<tray::Tray>().is_some()
+}
+
+/// Entry point of the desktop app.
+pub fn run() {
+    let builder = tauri::Builder::default()
+        // Must be the first plugin: a second launch focuses the running window and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| tray::show_main_window(app)))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(commands::handler())
+        .setup(|app| {
+            setup(app);
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                if close_to_tray(window.app_handle()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            WindowEvent::ThemeChanged(_) => {
+                if let Some(t) = window.app_handle().try_state::<tray::Tray>() {
+                    t.refresh_theme();
+                }
+            }
+            _ => {}
+        });
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("FlussoMCP: cannot start the application: {e}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| match event {
+        RunEvent::Exit => {
+            tauri::async_runtime::block_on(stop_engine(app));
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => tray::show_main_window(app),
+        _ => {}
+    });
+}

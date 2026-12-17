@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/flusso-core",
+    "crates/flusso-mail",
+    "crates/flusso-files",
+    "crates/flusso-engine",
+    "crates/flusso-bridge",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["FlussoMCP contributors"]
+repository = "https://github.com/flussomcp/flussomcp"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# Internal crates (the shell agent uncomments mail/files/engine when src-tauri uses them;
+# unused workspace deps only produce warnings)
+flusso-core = { path = "crates/flusso-core" }
+flusso-mail = { path = "crates/flusso-mail" }
+flusso-files = { path = "crates/flusso-files" }
+flusso-engine = { path = "crates/flusso-engine" }
+
+# Shared third-party crates: use `dep.workspace = true` (add features locally if needed)
+tokio = { version = "1.54.2", features = ["sync", "rt", "macros", "time"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde", "std"] }
+tracing = "0.1.45"
+base64 = "0.23.1"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Keep key derivation (Argon2id) and SQLite fast in debug builds and tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3

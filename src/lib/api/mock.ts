@@ -1,0 +1,1104 @@
+/**
+ * In-memory implementation of every command in commands.ts, used outside Tauri
+ * (`npm run dev` in a browser). It behaves like the real backend closely enough to develop
+ * and review the UI: approvals execute after a short delay, events are emitted, auto-approve
+ * expires, and a new pending action arrives every so often so the queue feels alive.
+ */
+import type {
+  AppEvents,
+  CommandArgs,
+  CommandName,
+  CommandResult,
+  Commands,
+  EventName,
+  EventPayload,
+} from "./commands";
+import type {
+  Action,
+  ActionCounts,
+  ActionPreview,
+  ActivityEntry,
+  ActivityFilter,
+  ApiKey,
+  AutoRule,
+  BackupInfo,
+  Category,
+  ConnectionTestResult,
+  EmailPreview,
+  Folder,
+  Guideline,
+  ImportCounts,
+  JsonValue,
+  MailAccount,
+  MailAddress,
+  Page,
+  ServerStatus,
+  Settings,
+  Tag,
+  TagTargetKind,
+  TagWithUsage,
+  ToolInfo,
+} from "./types";
+import {
+  ACC_WORK,
+  OLD_FILES,
+  emailPreview,
+  incomingAction,
+  iso,
+  mockId,
+  seedActions,
+  seedActivity,
+  seedApiKeys,
+  seedAutoRules,
+  seedCategories,
+  seedFolders,
+  seedGuidelines,
+  seedMailAccounts,
+  seedSettings,
+  seedTags,
+  seedTools,
+  unifiedDiff,
+} from "./mockData";
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+interface MockState {
+  settings: Settings;
+  tags: Tag[];
+  mailAccounts: MailAccount[];
+  categories: Category[];
+  folders: Folder[];
+  apiKeys: ApiKey[];
+  tools: ToolInfo[];
+  rules: AutoRule[];
+  guidelines: Guideline[];
+  actions: Action[];
+  activity: ActivityEntry[];
+  backups: BackupInfo[];
+  pendingRestore: string | null;
+  serverStartedAt: string;
+  incomingIndex: number;
+}
+
+function createState(): MockState {
+  const actions = seedActions();
+  const now = Date.now();
+  return {
+    settings: seedSettings(),
+    tags: seedTags(),
+    mailAccounts: seedMailAccounts(),
+    categories: seedCategories(),
+    folders: seedFolders(),
+    apiKeys: seedApiKeys(),
+    tools: seedTools(),
+    rules: seedAutoRules(),
+    guidelines: seedGuidelines(),
+    actions,
+    activity: seedActivity(actions),
+    backups: [0, 1, 2, 3].map((d) => {
+      const at = new Date(now - d * 86_400_000 - 3_600_000 * 9);
+      const stamp = at.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+      return { file_name: `flusso-${stamp}.db`, size_bytes: 412_000 + d * 3_100, created_at: at.toISOString(), safety_copy: false };
+    }),
+    pendingRestore: null,
+    serverStartedAt: iso(2 * 86_400_000),
+    incomingIndex: 0,
+  };
+}
+
+const state: MockState = createState();
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+function fail(code: string, message: string): never {
+  throw { code, message };
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const clone = <T>(v: T): T => structuredClone(v);
+const nowIso = () => new Date().toISOString();
+
+function findOr404<T extends { id: string }>(list: T[], id: string, what: string): T {
+  const item = list.find((x) => x.id === id);
+  if (!item) fail("not_found", `${what} non trovato`);
+  return item;
+}
+
+function paginate<T>(items: T[], limit?: number | null, offset?: number | null): Page<T> {
+  const l = Math.min(Math.max(limit ?? 50, 1), 500);
+  const o = Math.max(offset ?? 0, 0);
+  return { items: clone(items.slice(o, o + l)), total: items.length, limit: l, offset: o };
+}
+
+function isAutoApproveActive(): boolean {
+  const until = state.settings.approval.auto_all_until;
+  if (!until) return false;
+  if (until === "forever") return true;
+  return Date.parse(until) > Date.now();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------
+
+type AnyHandler = (payload: unknown) => void;
+const listeners = new Map<EventName, Set<AnyHandler>>();
+
+function emit<E extends EventName>(name: E, payload: AppEvents[E]): void {
+  const set = listeners.get(name);
+  if (!set) return;
+  for (const h of set) {
+    try {
+      h(clone(payload));
+    } catch (e) {
+      console.error(e);
+    }
+  }
+}
+
+export function mockListen<E extends EventName>(name: E, handler: (payload: EventPayload<E>) => void): () => void {
+  let set = listeners.get(name);
+  if (!set) {
+    set = new Set();
+    listeners.set(name, set);
+  }
+  const h = handler as AnyHandler;
+  set.add(h);
+  return () => set.delete(h);
+}
+
+function counts(): ActionCounts {
+  const c: ActionCounts = { pending: 0, approved: 0, executing: 0, done: 0, failed: 0, rejected: 0, expired: 0, cancelled: 0 };
+  for (const a of state.actions) c[a.status] += 1;
+  return c;
+}
+
+const emitQueue = () => emit("queue-changed", counts());
+
+function serverStatus(): ServerStatus {
+  const host = state.settings.server.bind_lan ? "0.0.0.0" : "127.0.0.1";
+  return {
+    state: "running",
+    paused: state.settings.server.paused,
+    host,
+    port: state.settings.server.port,
+    url: `http://127.0.0.1:${state.settings.server.port}/mcp`,
+    error: null,
+    started_at: state.serverStartedAt,
+  };
+}
+
+function logActivity(entry: Omit<ActivityEntry, "id" | "ts">): void {
+  const full: ActivityEntry = { id: mockId(), ts: nowIso(), ...entry };
+  state.activity.unshift(full);
+  emit("activity-added", full);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Action previews and execution
+// ---------------------------------------------------------------------------------------------
+
+function asObject(v: JsonValue): Record<string, JsonValue> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) fail("invalid_input", "Gli argomenti devono essere un oggetto JSON");
+  return v;
+}
+
+function str(v: JsonValue | undefined): string {
+  return typeof v === "string" ? v : "";
+}
+
+function addresses(v: JsonValue | undefined): MailAddress[] {
+  const list = Array.isArray(v) ? v : typeof v === "string" && v.trim() ? v.split(",") : [];
+  return list
+    .map((x) => (typeof x === "string" ? x.trim() : typeof x === "object" && x && !Array.isArray(x) ? str(x.email) : ""))
+    .filter(Boolean)
+    .map((email) => ({ email }));
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function buildPreview(action: Action, args: JsonValue): { summary: string; preview: ActionPreview | null } {
+  const a = asObject(args);
+  const tool = action.tool;
+  if (tool === "mail_send" || tool === "mail_save_draft" || tool === "mail_reply") {
+    const prev = action.preview?.type === "email" ? action.preview : null;
+    const body = str(a.body);
+    const to = tool === "mail_reply" && !a.to ? (prev?.to ?? []) : addresses(a.to);
+    if (tool !== "mail_reply" && to.length === 0 && tool === "mail_send") fail("invalid_input", "Serve almeno un destinatario");
+    for (const addr of [...to, ...addresses(a.cc), ...addresses(a.bcc)]) {
+      if (!EMAIL_RE.test(addr.email)) fail("invalid_input", `Indirizzo non valido: ${addr.email}`);
+    }
+    const subject = tool === "mail_reply" ? (prev?.subject ?? "") : str(a.subject);
+    if (!subject.trim()) fail("invalid_input", "L'oggetto non può essere vuoto");
+    const quoteIdx = prev?.body_text.indexOf("\nIl giorno ") ?? -1;
+    const quote = tool === "mail_reply" && prev && quoteIdx >= 0 ? prev.body_text.slice(quoteIdx) : "";
+    const preview: EmailPreview = emailPreview({
+      ...(prev ?? {}),
+      to,
+      cc: tool === "mail_reply" ? (prev?.cc ?? []) : addresses(a.cc),
+      bcc: tool === "mail_reply" ? (prev?.bcc ?? []) : addresses(a.bcc),
+      subject,
+      body_text: quote ? `${body}\n${quote}` : body,
+    });
+    const first = to[0]?.email ?? "";
+    const summary =
+      tool === "mail_send"
+        ? `Invia «${subject}» a ${first}${to.length > 1 ? ` e altri ${to.length - 1}` : ""}`
+        : tool === "mail_save_draft"
+          ? `Salva bozza «${subject}»`
+          : action.summary;
+    return { summary, preview };
+  }
+  if (tool === "files_write") {
+    const path = str(a.path).trim();
+    if (!path) fail("invalid_input", "Il percorso non può essere vuoto");
+    if (path.startsWith("/") || path.includes("..") || /^[a-zA-Z]:/.test(path)) fail("path_escapes_root", "Il percorso deve restare dentro la cartella");
+    const prev = action.preview?.type === "file" ? action.preview : null;
+    const folderId = prev?.folder_id ?? action.resource_id ?? "";
+    const old = OLD_FILES[`${folderId}:${path}`] ?? null;
+    const content = str(a.content);
+    return {
+      summary: `${old === null ? "Crea" : "Sovrascrivi"} ${path} in ${prev?.folder_label ?? action.resource_label ?? ""}`,
+      preview: {
+        type: "file",
+        folder_id: folderId,
+        folder_label: prev?.folder_label ?? action.resource_label ?? "",
+        path,
+        operation: old === null ? "create" : "overwrite",
+        old_size: old?.length ?? null,
+        new_size: new TextEncoder().encode(content).length,
+        is_binary: false,
+        diff: unifiedDiff(path, old ?? "", content),
+        truncated: false,
+      },
+    };
+  }
+  // Operations: keep the previous preview, refresh the visible fields from the args.
+  const prev = action.preview?.type === "operation" ? clone(action.preview) : null;
+  if (prev) {
+    for (const f of prev.fields) {
+      if (f.label === "Percorso" && typeof a.path === "string") f.value = a.path;
+      if (f.label === "A" && typeof a.destination === "string") f.value = a.destination;
+      if (f.label === "A" && typeof a.to === "string") f.value = a.to;
+      if (f.label === "Da" && typeof a.from === "string") f.value = a.from;
+    }
+  }
+  return { summary: action.summary, preview: prev };
+}
+
+function resultFor(action: Action): { ok: true; result: JsonValue } | { ok: false; error: string } {
+  const a = (typeof action.args === "object" && action.args && !Array.isArray(action.args) ? action.args : {}) as Record<string, JsonValue>;
+  switch (action.tool) {
+    case "mail_send":
+      return { ok: true, result: { message_id: `<${Date.now()}.flusso@studiorossi.it>`, accepted: addresses(a.to).map((x) => x.email), saved_to_sent: true } };
+    case "mail_reply":
+      return { ok: true, result: { message_id: `<${Date.now()}.re.flusso@studiorossi.it>`, in_reply_to: a.uid ?? null, saved_to_sent: true } };
+    case "mail_save_draft":
+      return { ok: true, result: { saved: true, folder: "Bozze", uid: 1200 + Math.floor(Math.random() * 90) } };
+    case "mail_move":
+      if (str(a.destination) === "Archivio/Newsletter") {
+        return { ok: false, error: "La cartella «Archivio/Newsletter» non esiste nell'account Personale. Cartelle simili: «Archivio», «Newsletter»." };
+      }
+      return { ok: true, result: { moved: Array.isArray(a.uids) ? a.uids.length : 0, destination: a.destination ?? null } };
+    case "mail_set_flags":
+      return { ok: true, result: { updated: Array.isArray(a.uids) ? a.uids.length : 0 } };
+    case "mail_delete":
+      return { ok: true, result: { moved_to_trash: Array.isArray(a.uids) ? a.uids.length : 0 } };
+    case "files_write":
+      return { ok: true, result: { path: a.path ?? null, size: new TextEncoder().encode(str(a.content)).length, created: action.preview?.type === "file" && action.preview.operation === "create" } };
+    case "files_mkdir":
+      return { ok: true, result: { path: a.path ?? null, kind: "dir" } };
+    case "files_move":
+      return { ok: true, result: { from: a.from ?? null, to: a.to ?? null } };
+    case "files_delete":
+      return { ok: true, result: { deleted: a.path ?? null, recursive: a.recursive ?? false } };
+    default:
+      return { ok: true, result: { ok: true } };
+  }
+}
+
+/** pending -> approved -> executing -> done/failed, with events along the way. */
+async function decideAndExecute(action: Action, decidedBy: Action["decided_by"], note: string | null): Promise<Action> {
+  if (action.status !== "pending") fail("conflict", "L'azione non è più in attesa");
+  if (action.expires_at && Date.parse(action.expires_at) < Date.now()) fail("conflict", "L'azione è scaduta");
+  action.status = "approved";
+  action.decided_at = nowIso();
+  action.decided_by = decidedBy;
+  action.decision_note = note;
+  emitQueue();
+  await sleep(150);
+  action.status = "executing";
+  emitQueue();
+  const started = Date.now();
+  await sleep(700 + Math.random() * 900);
+  const outcome = resultFor(action);
+  action.executed_at = nowIso();
+  if (outcome.ok) {
+    action.status = "done";
+    action.result = outcome.result;
+  } else {
+    action.status = "failed";
+    action.error = outcome.error;
+  }
+  emitQueue();
+  logActivity({
+    api_key_id: action.api_key_id,
+    api_key_name: action.api_key_name,
+    kind: "execute",
+    tool: action.tool,
+    summary: action.summary,
+    ok: outcome.ok,
+    error: outcome.ok ? null : outcome.error,
+    duration_ms: Date.now() - started,
+    action_id: action.id,
+  });
+  return clone(action);
+}
+
+function getAction(id: string): Action {
+  return findOr404(state.actions, id, "Azione");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tags usage
+// ---------------------------------------------------------------------------------------------
+
+function tagUsage(tag: Tag): TagWithUsage {
+  const tools = state.tools.filter((t) => t.tag_ids.includes(tag.id)).length;
+  const mail = state.mailAccounts.filter((t) => t.tag_ids.includes(tag.id)).length;
+  const folders = state.folders.filter((t) => t.tag_ids.includes(tag.id)).length;
+  const guidelines = state.guidelines.filter((t) => t.tag_ids.includes(tag.id)).length;
+  return { ...tag, usage: { tools, mail_accounts: mail, folders, guidelines, total: tools + mail + folders + guidelines } };
+}
+
+function validateTagName(name: string, exceptId?: string): string {
+  const n = name.trim();
+  if (!n) fail("invalid_input", "Il nome del tag non può essere vuoto");
+  if (/[\s,]/.test(n)) fail("invalid_input", "Il nome del tag non può contenere spazi o virgole");
+  if (n.length > 40) fail("invalid_input", "Il nome del tag è troppo lungo (max 40)");
+  if (state.tags.some((t) => t.id !== exceptId && t.name.toLowerCase() === n.toLowerCase())) fail("conflict", `Esiste già un tag «${n}»`);
+  return n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guidelines preview
+// ---------------------------------------------------------------------------------------------
+
+function applicableGuidelines(tagIds: string[] | null): Guideline[] {
+  return state.guidelines
+    .filter((g) => g.enabled && (g.scope === "global" || tagIds === null || g.tag_ids.some((t) => tagIds.includes(t))))
+    .sort((a, b) => a.sort - b.sort);
+}
+
+function visibleTagsForKey(keyId: string | null | undefined): string[] | null {
+  if (!keyId) return null;
+  const key = state.apiKeys.find((k) => k.id === keyId);
+  if (!key) return null;
+  const sel = key.scopes.tools;
+  if (sel.mode === "all") return null;
+  if (sel.mode === "tags") return [...sel.ids, "00000000-0000-7000-8000-000000000003"];
+  if (sel.mode === "only") return Array.from(new Set(state.tools.filter((t) => sel.ids.includes(t.name)).flatMap((t) => t.tag_ids)));
+  return [];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connection test
+// ---------------------------------------------------------------------------------------------
+
+async function fakeTest(ok: boolean, okMessage: string, failMessage: string, details: string[]): Promise<ConnectionTestResult> {
+  await sleep(900 + Math.random() * 700);
+  return ok
+    ? { ok: true, message: okMessage, latency_ms: 120 + Math.round(Math.random() * 180), details, error_code: null }
+    : { ok: false, message: failMessage, latency_ms: null, details: [], error_code: "auth_failed" };
+}
+
+const emptyCounts = (): ImportCounts => ({
+  tags: 0,
+  taggings: 0,
+  mail_accounts: 0,
+  categories: 0,
+  folders: 0,
+  api_keys: 0,
+  tool_settings: 0,
+  auto_rules: 0,
+  guidelines: 0,
+  secrets: 0,
+});
+
+function currentCounts(): ImportCounts {
+  return {
+    ...emptyCounts(),
+    tags: state.tags.length,
+    taggings: state.tools.reduce((n, t) => n + t.tag_ids.length, 0),
+    mail_accounts: state.mailAccounts.length,
+    categories: state.categories.length,
+    folders: state.folders.length,
+    api_keys: state.apiKeys.length,
+    tool_settings: state.tools.length,
+    auto_rules: state.rules.length,
+    guidelines: state.guidelines.length,
+  };
+}
+
+const gdriveFlows = new Map<string, { cancelled: boolean }>();
+
+function randomKey(): string {
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const bytes = crypto.getRandomValues(new Uint8Array(40));
+  return `flusso_${Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("")}`;
+}
+
+function setAutoAll(value: Settings["approval"]["auto_all_until"]): void {
+  state.settings.approval.auto_all_until = value;
+  emit("settings-changed", state.settings);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------------------------
+
+type Handlers = { [K in CommandName]: (args: CommandArgs<K>) => CommandResult<K> | Promise<CommandResult<K>> };
+
+const handlers = {
+  // ------------------------------------------------------------------ Queue
+  actions_list: ({ filter }) => {
+    const search = filter.search?.trim().toLowerCase();
+    const tagTools = filter.tag_id ? new Set(state.tools.filter((t) => t.tag_ids.includes(filter.tag_id as string)).map((t) => t.name)) : null;
+    const items = state.actions
+      .filter((a) => !filter.statuses?.length || filter.statuses.includes(a.status))
+      .filter((a) => !filter.tool || a.tool === filter.tool)
+      .filter((a) => !filter.api_key_id || a.api_key_id === filter.api_key_id)
+      .filter((a) => !tagTools || tagTools.has(a.tool))
+      .filter(
+        (a) =>
+          !search ||
+          [a.summary, a.tool, a.api_key_name ?? "", a.resource_label ?? "", a.decision_note ?? ""].some((s) => s.toLowerCase().includes(search)),
+      )
+      .sort((x, y) => (filter.oldest_first ? x.created_at.localeCompare(y.created_at) : y.created_at.localeCompare(x.created_at)));
+    return paginate(items, filter.limit, filter.offset);
+  },
+  action_get: ({ id }) => clone(getAction(id)),
+  action_counts: () => counts(),
+  action_approve: ({ id, note }) => decideAndExecute(getAction(id), "user", note ?? null),
+  action_reject: ({ id, note }) => {
+    const a = getAction(id);
+    if (a.status !== "pending") fail("conflict", "L'azione non è più in attesa");
+    a.status = "rejected";
+    a.decided_at = nowIso();
+    a.decided_by = "user";
+    a.decision_note = note?.trim() || null;
+    emitQueue();
+    return clone(a);
+  },
+  action_preview_args: ({ id, args }) => {
+    const a = getAction(id);
+    return clone(buildPreview(a, args));
+  },
+  action_edit_approve: ({ id, args, note }) => {
+    const a = getAction(id);
+    if (a.status !== "pending") fail("conflict", "L'azione non è più in attesa");
+    const built = buildPreview(a, args);
+    a.original_args ??= a.args;
+    a.args = args;
+    a.summary = built.summary;
+    a.preview = built.preview;
+    return decideAndExecute(a, "user", note ?? null);
+  },
+  actions_approve_bulk: async ({ ids }) => {
+    const results = await Promise.allSettled(ids.map((id) => decideAndExecute(getAction(id), "user", null)));
+    return {
+      succeeded: ids.filter((_, i) => results[i].status === "fulfilled"),
+      failed: results.flatMap((r, i) => (r.status === "rejected" ? [{ id: ids[i], error: String((r.reason as { message?: string }).message ?? r.reason) }] : [])),
+    };
+  },
+  actions_reject_bulk: ({ ids, note }) => {
+    const succeeded: string[] = [];
+    const failed: { id: string; error: string }[] = [];
+    for (const id of ids) {
+      const a = state.actions.find((x) => x.id === id);
+      if (!a || a.status !== "pending") {
+        failed.push({ id, error: "L'azione non è più in attesa" });
+        continue;
+      }
+      a.status = "rejected";
+      a.decided_at = nowIso();
+      a.decided_by = "user";
+      a.decision_note = note?.trim() || null;
+      succeeded.push(id);
+    }
+    emitQueue();
+    return { succeeded, failed };
+  },
+  action_create_rule: async ({ id, how }) => {
+    const a = getAction(id);
+    if (a.status !== "pending") fail("conflict", "L'azione non è più in attesa");
+    const rule: AutoRule = {
+      id: mockId(),
+      tool: a.tool,
+      api_key_id: how.same_key ? a.api_key_id : null,
+      resource_kind: how.same_resource ? a.resource_kind : null,
+      resource_id: how.same_resource ? a.resource_id : null,
+      note: how.note?.trim() || null,
+      enabled: true,
+      created_at: nowIso(),
+      hits: 1,
+    };
+    state.rules.push(rule);
+    void decideAndExecute(a, `rule:${rule.id}`, null).catch(() => undefined);
+    return clone(rule);
+  },
+  auto_approve_set: ({ duration }) => {
+    const value =
+      duration === "off" ? null : duration === "forever" ? "forever" : new Date(Date.now() + (duration === "15m" ? 15 : 60) * 60_000).toISOString();
+    setAutoAll(value);
+    return clone(state.settings);
+  },
+  server_set_paused: ({ paused }) => {
+    state.settings.server.paused = paused;
+    const status = serverStatus();
+    emit("server-status", status);
+    emit("settings-changed", state.settings);
+    logActivity({ api_key_id: null, api_key_name: null, kind: "system", tool: null, summary: paused ? "Server MCP in pausa" : "Server MCP ripreso", ok: true, error: null, duration_ms: null, action_id: null });
+    return status;
+  },
+
+  // ------------------------------------------------------------------ Activity
+  activity_list: ({ filter }) => paginate(filterActivity(filter), filter.limit, filter.offset),
+  activity_export_csv: async ({ filter }) => {
+    await sleep(300);
+    return { path: "C:\\Users\\mario\\Downloads\\flusso-attivita.csv", count: filterActivity(filter).length };
+  },
+
+  // ------------------------------------------------------------------ Mail
+  mail_accounts_list: () => clone(state.mailAccounts),
+  mail_account_get: ({ id }) => clone(findOr404(state.mailAccounts, id, "Account")),
+  mail_account_create: ({ input, password }) => {
+    if (!input.name.trim()) fail("invalid_input", "Il nome non può essere vuoto");
+    if (!EMAIL_RE.test(input.email)) fail("invalid_input", "Indirizzo email non valido");
+    if (state.mailAccounts.some((m) => m.name.toLowerCase() === input.name.trim().toLowerCase())) fail("conflict", `Esiste già un account «${input.name}»`);
+    const id = mockId();
+    const acc: MailAccount = {
+      id,
+      ...input,
+      name: input.name.trim(),
+      display_name: input.display_name ?? null,
+      signature: input.signature ?? null,
+      secret_ref: password ? `mail:${id}` : null,
+      last_check_at: null,
+      last_check_ok: null,
+      last_check_error: null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+      tag_ids: input.tag_ids ?? ["00000000-0000-7000-8000-000000000001"],
+    };
+    state.mailAccounts.push(acc);
+    return clone(acc);
+  },
+  mail_account_update: ({ id, input, password }) => {
+    const acc = findOr404(state.mailAccounts, id, "Account");
+    if (state.mailAccounts.some((m) => m.id !== id && m.name.toLowerCase() === input.name.trim().toLowerCase())) fail("conflict", `Esiste già un account «${input.name}»`);
+    Object.assign(acc, {
+      ...input,
+      display_name: input.display_name ?? null,
+      signature: input.signature ?? null,
+      tag_ids: input.tag_ids ?? acc.tag_ids,
+      secret_ref: password ? `mail:${id}` : acc.secret_ref,
+      updated_at: nowIso(),
+    });
+    return clone(acc);
+  },
+  mail_account_set_enabled: ({ id, enabled }) => {
+    const acc = findOr404(state.mailAccounts, id, "Account");
+    acc.enabled = enabled;
+    acc.updated_at = nowIso();
+    return clone(acc);
+  },
+  mail_account_delete: ({ id }) => {
+    findOr404(state.mailAccounts, id, "Account");
+    state.mailAccounts = state.mailAccounts.filter((m) => m.id !== id);
+    state.rules = state.rules.filter((r) => r.resource_id !== id);
+    return null;
+  },
+  mail_account_test: async ({ id }) => {
+    const acc = findOr404(state.mailAccounts, id, "Account");
+    const res = await fakeTest(!!acc.secret_ref, "Connessione riuscita (IMAP e SMTP)", "Autenticazione non riuscita: password mancante", [
+      `IMAP ${acc.imap_host}:${acc.imap_port} — ok, 14 cartelle`,
+      `SMTP ${acc.smtp_host}:${acc.smtp_port} — ok`,
+    ]);
+    acc.last_check_at = nowIso();
+    acc.last_check_ok = res.ok;
+    acc.last_check_error = res.ok ? null : res.message;
+    return res;
+  },
+  mail_account_test_settings: ({ input, password, account_id }) => {
+    const stored = account_id ? state.mailAccounts.find((m) => m.id === account_id)?.secret_ref : null;
+    return fakeTest(!!(password || stored) && !input.imap_host.includes("errato"), "Connessione riuscita (IMAP e SMTP)", "Autenticazione non riuscita: controlla utente e password", [
+      `IMAP ${input.imap_host}:${input.imap_port} — ok`,
+      `SMTP ${input.smtp_host}:${input.smtp_port} — ok`,
+    ]);
+  },
+
+  // ------------------------------------------------------------------ Categories and folders
+  categories_list: () => clone([...state.categories].sort((a, b) => a.sort - b.sort)),
+  category_create: ({ input }) => {
+    if (!input.name.trim()) fail("invalid_input", "Il nome non può essere vuoto");
+    if (state.categories.some((c) => c.name.toLowerCase() === input.name.trim().toLowerCase())) fail("conflict", `Esiste già una categoria «${input.name}»`);
+    const cat: Category = { id: mockId(), ...input, name: input.name.trim(), sort: state.categories.length };
+    state.categories.push(cat);
+    return clone(cat);
+  },
+  category_update: ({ id, input }) => {
+    const cat = findOr404(state.categories, id, "Categoria");
+    Object.assign(cat, input);
+    return clone(cat);
+  },
+  category_delete: ({ id }) => {
+    findOr404(state.categories, id, "Categoria");
+    if (state.folders.some((f) => f.category_id === id)) fail("conflict", "La categoria contiene ancora delle cartelle");
+    state.categories = state.categories.filter((c) => c.id !== id);
+    return null;
+  },
+  categories_reorder: ({ ids }) => {
+    ids.forEach((id, i) => {
+      const c = state.categories.find((x) => x.id === id);
+      if (c) c.sort = i;
+    });
+    return clone([...state.categories].sort((a, b) => a.sort - b.sort));
+  },
+  folders_list: () => clone(state.folders),
+  folder_get: ({ id }) => clone(findOr404(state.folders, id, "Cartella")),
+  folder_create: ({ input, credential }) => {
+    if (!input.name.trim()) fail("invalid_input", "Il nome non può essere vuoto");
+    if (input.provider === "local" && !/^([a-zA-Z]:\\|\/)/.test(input.config.path)) fail("invalid_input", "Il percorso locale deve essere assoluto");
+    const id = mockId();
+    const folder = {
+      ...input,
+      id,
+      name: input.name.trim(),
+      secret_ref: credential ? `folder:${id}` : null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+      tag_ids: input.tag_ids ?? ["00000000-0000-7000-8000-000000000002"],
+    } as Folder;
+    state.folders.push(folder);
+    return clone(folder);
+  },
+  folder_update: ({ id, input, credential }) => {
+    const folder = findOr404(state.folders, id, "Cartella");
+    const updated = {
+      ...folder,
+      ...input,
+      tag_ids: input.tag_ids ?? folder.tag_ids,
+      secret_ref: credential ? `folder:${id}` : folder.secret_ref,
+      updated_at: nowIso(),
+    } as Folder;
+    state.folders = state.folders.map((f) => (f.id === id ? updated : f));
+    return clone(updated);
+  },
+  folder_set_enabled: ({ id, enabled }) => {
+    const folder = findOr404(state.folders, id, "Cartella");
+    folder.enabled = enabled;
+    return clone(folder);
+  },
+  folder_delete: ({ id }) => {
+    findOr404(state.folders, id, "Cartella");
+    state.folders = state.folders.filter((f) => f.id !== id);
+    state.rules = state.rules.filter((r) => r.resource_id !== id);
+    return null;
+  },
+  folder_test: ({ id }) => {
+    const f = findOr404(state.folders, id, "Cartella");
+    return fakeTest(f.provider === "local" || !!f.secret_ref, "Cartella raggiungibile", "Credenziali mancanti o non valide", [
+      f.provider === "local" ? `Percorso ${f.config.path} — lettura ok` : "Autenticazione ok",
+      f.access === "read_write" ? "Scrittura consentita" : "Sola lettura",
+    ]);
+  },
+  folder_test_settings: ({ input, credential, folder_id }) => {
+    const stored = folder_id ? state.folders.find((f) => f.id === folder_id)?.secret_ref : null;
+    return fakeTest(input.provider === "local" || !!credential || !!stored, "Cartella raggiungibile", "Credenziali mancanti o non valide", ["Elenco della radice ok"]);
+  },
+  pick_directory: async () => {
+    await sleep(400);
+    return "C:\\Users\\mario\\Documenti\\Preventivi";
+  },
+  gdrive_oauth_start: async () => {
+    await sleep(500);
+    const flow_id = mockId();
+    gdriveFlows.set(flow_id, { cancelled: false });
+    return { flow_id, auth_url: `https://accounts.google.com/o/oauth2/v2/auth?client_id=mock&state=${flow_id}` };
+  },
+  gdrive_oauth_complete: async ({ flow_id }) => {
+    const flow = gdriveFlows.get(flow_id);
+    if (!flow) fail("not_found", "Flusso di autorizzazione non trovato");
+    await sleep(2500);
+    if (flow.cancelled) fail("cancelled", "Autorizzazione annullata");
+    return { flow_id, account_email: "mario.rossi82@gmail.com" };
+  },
+  gdrive_oauth_cancel: ({ flow_id }) => {
+    const flow = gdriveFlows.get(flow_id);
+    if (flow) flow.cancelled = true;
+    return null;
+  },
+
+  // ------------------------------------------------------------------ Tools
+  tools_list: () => clone(state.tools),
+  tool_update: ({ name, patch }) => {
+    const tool = state.tools.find((t) => t.name === name);
+    if (!tool) fail("not_found", "Strumento non trovato");
+    if (tool.system && patch.enabled === false) fail("conflict", "Gli strumenti di sistema non si possono disattivare");
+    if (patch.enabled !== null && patch.enabled !== undefined) tool.enabled = patch.enabled;
+    if (patch.approval) tool.approval = patch.approval;
+    return clone(tool);
+  },
+  auto_rules_list: () => clone(state.rules),
+  auto_rule_update: ({ id, input }) => {
+    const rule = findOr404(state.rules, id, "Regola");
+    Object.assign(rule, { ...input, api_key_id: input.api_key_id ?? null, resource_kind: input.resource_kind ?? null, resource_id: input.resource_id ?? null, note: input.note ?? null });
+    return clone(rule);
+  },
+  auto_rule_set_enabled: ({ id, enabled }) => {
+    const rule = findOr404(state.rules, id, "Regola");
+    rule.enabled = enabled;
+    return clone(rule);
+  },
+  auto_rule_delete: ({ id }) => {
+    findOr404(state.rules, id, "Regola");
+    state.rules = state.rules.filter((r) => r.id !== id);
+    return null;
+  },
+
+  // ------------------------------------------------------------------ Guidelines
+  guidelines_list: () => clone([...state.guidelines].sort((a, b) => a.sort - b.sort)),
+  guideline_create: ({ input }) => {
+    if (!input.title.trim()) fail("invalid_input", "Il titolo non può essere vuoto");
+    if (input.scope === "tags" && !input.tag_ids?.length) fail("invalid_input", "Scegli almeno un tag");
+    const g: Guideline = {
+      id: mockId(),
+      ...input,
+      tag_ids: input.scope === "tags" ? (input.tag_ids ?? []) : [],
+      sort: state.guidelines.length,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    state.guidelines.push(g);
+    return clone(g);
+  },
+  guideline_update: ({ id, input }) => {
+    const g = findOr404(state.guidelines, id, "Linea guida");
+    if (input.scope === "tags" && !input.tag_ids?.length) fail("invalid_input", "Scegli almeno un tag");
+    Object.assign(g, { ...input, tag_ids: input.scope === "tags" ? (input.tag_ids ?? []) : [], updated_at: nowIso() });
+    return clone(g);
+  },
+  guideline_set_enabled: ({ id, enabled }) => {
+    const g = findOr404(state.guidelines, id, "Linea guida");
+    g.enabled = enabled;
+    return clone(g);
+  },
+  guideline_delete: ({ id }) => {
+    findOr404(state.guidelines, id, "Linea guida");
+    state.guidelines = state.guidelines.filter((g) => g.id !== id);
+    return null;
+  },
+  guidelines_reorder: ({ ids }) => {
+    ids.forEach((id, i) => {
+      const g = state.guidelines.find((x) => x.id === id);
+      if (g) g.sort = i;
+    });
+    return clone([...state.guidelines].sort((a, b) => a.sort - b.sort));
+  },
+  guidelines_preview: ({ api_key_id, tag_ids }) => {
+    const visible = tag_ids ?? visibleTagsForKey(api_key_id);
+    const list = applicableGuidelines(visible);
+    const instructions = list.length
+      ? `The user has set these guidelines. Follow them:\n\n${list.map((g) => `## ${g.title}\n${g.body}`).join("\n\n")}`
+      : "";
+    const tools = state.tools
+      .filter((t) => visible === null || t.system || t.tag_ids.some((x) => visible.includes(x)))
+      .map((t) => {
+        const own = list.filter((g) => g.scope === "tags" && g.tag_ids.some((x) => t.tag_ids.includes(x)));
+        return { tool: t.name, text: own.length ? `Guidelines:\n${own.map((g) => `- ${g.title}: ${g.body}`).join("\n")}` : "" };
+      })
+      .filter((t) => t.text);
+    return { instructions, guidelines: clone(list), tools };
+  },
+
+  // ------------------------------------------------------------------ Tags
+  tags_list: () => state.tags.map(tagUsage),
+  tag_create: ({ input }) => {
+    const tag: Tag = { id: mockId(), name: validateTagName(input.name), color: input.color, description: input.description ?? null, builtin: false };
+    state.tags.push(tag);
+    return clone(tag);
+  },
+  tag_update: ({ id, input }) => {
+    const tag = findOr404(state.tags, id, "Tag");
+    tag.name = validateTagName(input.name, id);
+    tag.color = input.color;
+    tag.description = input.description ?? null;
+    return clone(tag);
+  },
+  tag_delete: ({ id }) => {
+    const tag = findOr404(state.tags, id, "Tag");
+    if (tag.builtin) fail("conflict", "I tag predefiniti non si possono eliminare");
+    state.tags = state.tags.filter((t) => t.id !== id);
+    const strip = <T extends { tag_ids: string[] }>(x: T) => {
+      x.tag_ids = x.tag_ids.filter((t) => t !== id);
+    };
+    state.tools.forEach(strip);
+    state.mailAccounts.forEach(strip);
+    state.folders.forEach(strip);
+    state.guidelines.forEach(strip);
+    return null;
+  },
+  tags_set_for_target: ({ target_kind, target_id, tag_ids }) => {
+    const valid = tag_ids.filter((id) => state.tags.some((t) => t.id === id));
+    const targets: Record<TagTargetKind, { tag_ids: string[]; id?: string; name?: string }[]> = {
+      tool: state.tools,
+      mail_account: state.mailAccounts,
+      folder: state.folders,
+      guideline: state.guidelines,
+    };
+    const target = targets[target_kind].find((x) => (target_kind === "tool" ? x.name === target_id : x.id === target_id));
+    if (!target) fail("not_found", "Elemento non trovato");
+    target.tag_ids = valid;
+    return [...valid];
+  },
+
+  // ------------------------------------------------------------------ Keys and connection
+  api_keys_list: () => clone(state.apiKeys),
+  api_key_create: ({ input }) => {
+    if (!input.name.trim()) fail("invalid_input", "Il nome non può essere vuoto");
+    const plaintext = randomKey();
+    const key: ApiKey = {
+      id: mockId(),
+      name: input.name.trim(),
+      prefix: plaintext.slice(0, 12),
+      scopes: clone(input.scopes),
+      note: input.note ?? null,
+      expires_at: input.expires_at ?? null,
+      last_used_at: null,
+      revoked_at: null,
+      created_at: nowIso(),
+    };
+    state.apiKeys.push(key);
+    return { key: clone(key), plaintext };
+  },
+  api_key_update: ({ id, input }) => {
+    const key = findOr404(state.apiKeys, id, "Chiave");
+    Object.assign(key, { name: input.name.trim(), scopes: clone(input.scopes), note: input.note ?? null, expires_at: input.expires_at ?? null });
+    return clone(key);
+  },
+  api_key_revoke: ({ id }) => {
+    const key = findOr404(state.apiKeys, id, "Chiave");
+    key.revoked_at ??= nowIso();
+    return clone(key);
+  },
+  api_key_delete: ({ id }) => {
+    findOr404(state.apiKeys, id, "Chiave");
+    state.apiKeys = state.apiKeys.filter((k) => k.id !== id);
+    state.rules = state.rules.filter((r) => r.api_key_id !== id);
+    return null;
+  },
+  server_info: () => {
+    const status = serverStatus();
+    return {
+      status,
+      mcp_url: status.url,
+      health_url: `http://127.0.0.1:${status.port}/health`,
+      lan_urls: state.settings.server.bind_lan ? [`http://192.168.1.24:${status.port}/mcp`] : [],
+      bridge_path: "C:\\Program Files\\FlussoMCP\\flusso-bridge.exe",
+    };
+  },
+  server_restart: async () => {
+    emit("server-status", { ...serverStatus(), state: "starting", started_at: null });
+    await sleep(800);
+    state.serverStartedAt = nowIso();
+    const status = serverStatus();
+    emit("server-status", status);
+    return status;
+  },
+
+  // ------------------------------------------------------------------ Settings
+  settings_get: () => clone(state.settings),
+  settings_update: ({ patch }) => {
+    const s = state.settings;
+    const range = (v: number, min: number, max: number, label: string) => {
+      if (!Number.isInteger(v) || v < min || v > max) fail("invalid_input", `${label}: valore fuori intervallo (${min}–${max})`);
+      return v;
+    };
+    if (patch.server_port != null) s.server.port = range(patch.server_port, 1024, 65535, "Porta");
+    if (patch.server_bind_lan != null) s.server.bind_lan = patch.server_bind_lan;
+    if (patch.approval_wait_seconds != null) s.approval.wait_seconds = range(patch.approval_wait_seconds, 0, 120, "Attesa");
+    if (patch.approval_expire_hours != null) s.approval.expire_hours = range(patch.approval_expire_hours, 1, 720, "Scadenza");
+    if (patch.ui_theme != null) s.ui.theme = patch.ui_theme;
+    if (patch.ui_language != null) s.ui.language = patch.ui_language;
+    if (patch.backup_auto != null) s.backup.auto = patch.backup_auto;
+    if (patch.backup_keep != null) s.backup.keep = range(patch.backup_keep, 1, 365, "Backup da conservare");
+    if (patch.app_close_to_tray != null) s.app.close_to_tray = patch.app_close_to_tray;
+    if (patch.notifications_enabled != null) s.notifications.enabled = patch.notifications_enabled;
+    emit("settings-changed", s);
+    return clone(s);
+  },
+  config_export: async ({ passphrase }) => {
+    if (passphrase && passphrase.length < 8) fail("invalid_input", "La passphrase deve avere almeno 8 caratteri");
+    await sleep(passphrase ? 1200 : 400);
+    return { path: "C:\\Users\\mario\\Documenti\\configurazione.flusso.json", count: null };
+  },
+  config_import_pick: async () => {
+    await sleep(400);
+    return {
+      path: "C:\\Users\\mario\\Downloads\\studio.flusso.json",
+      preview: {
+        format_version: 1,
+        app_version: "0.1.0",
+        exported_at: iso(3 * 86_400_000),
+        counts: { ...currentCounts(), secrets: 4 },
+        conflicts: [
+          { kind: "mail_account", id: ACC_WORK, name: "Studio", resolution: "update_existing" },
+          { kind: "tag", id: "x", name: "clienti", resolution: "merge_by_name" },
+        ],
+        has_secrets: true,
+        warnings: [],
+      },
+    };
+  },
+  config_import_apply: async ({ mode, passphrase }) => {
+    await sleep(900);
+    if (passphrase !== undefined && passphrase !== null && passphrase !== "" && passphrase !== "passphrase") fail("wrong_passphrase", "Passphrase errata: nessuna modifica applicata");
+    return { mode, counts: { ...currentCounts(), secrets: passphrase ? 4 : 0 }, warnings: passphrase ? [] : ["Segreti non importati: serve la passphrase"] };
+  },
+  backup_now: async () => {
+    await sleep(600);
+    const at = new Date();
+    const stamp = at.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+    const info: BackupInfo = { file_name: `flusso-${stamp}.db`, size_bytes: 418_304, created_at: at.toISOString(), safety_copy: false };
+    state.backups.unshift(info);
+    state.backups = state.backups.slice(0, state.settings.backup.keep);
+    return clone(info);
+  },
+  backups_list: () => clone(state.backups),
+  backup_restore: ({ file_name }) => {
+    if (!state.backups.some((b) => b.file_name === file_name)) fail("not_found", "Backup non trovato");
+    state.pendingRestore = file_name;
+    return { file_name, restart_required: true };
+  },
+  backup_restore_cancel: () => {
+    const was = state.pendingRestore !== null;
+    state.pendingRestore = null;
+    return was;
+  },
+  app_info: () => ({
+    name: "FlussoMCP",
+    version: "0.1.0",
+    data_dir: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP",
+    db_path: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP\\flusso.db",
+    backups_dir: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP\\backups",
+    vault: "keychain",
+    os: "windows (anteprima browser)",
+    arch: "x86_64",
+    pending_restore: state.pendingRestore,
+  }),
+  open_data_dir: () => null,
+  app_restart: () => {
+    window.setTimeout(() => window.location.reload(), 200);
+    return null;
+  },
+} satisfies Handlers;
+
+// Compile-time check: every command of the contract has a handler (and nothing else).
+const _exhaustive: Record<CommandName, unknown> = handlers;
+void _exhaustive;
+type _NoExtra = Exclude<keyof typeof handlers, keyof Commands> extends never ? true : never;
+const _noExtra: _NoExtra = true;
+void _noExtra;
+
+function filterActivity(filter: ActivityFilter): ActivityEntry[] {
+  const search = filter.search?.trim().toLowerCase();
+  return state.activity
+    .filter((e) => !filter.kinds?.length || filter.kinds.includes(e.kind))
+    .filter((e) => !filter.tool || e.tool === filter.tool)
+    .filter((e) => !filter.api_key_id || e.api_key_id === filter.api_key_id)
+    .filter((e) => filter.ok === null || filter.ok === undefined || e.ok === filter.ok)
+    .filter((e) => !filter.action_id || e.action_id === filter.action_id)
+    .filter((e) => !filter.since || e.ts >= filter.since)
+    .filter((e) => !filter.until || e.ts <= filter.until)
+    .filter((e) => !search || [e.summary, e.tool ?? "", e.api_key_name ?? "", e.error ?? ""].some((s) => s.toLowerCase().includes(search)));
+}
+
+/** Simulated latency so loading states are visible but never annoying. */
+function latencyFor(name: CommandName): number {
+  if (name === "action_counts" || name === "settings_get") return 40;
+  return 120 + Math.random() * 200;
+}
+
+export async function mockInvoke<K extends CommandName>(name: K, args: CommandArgs<K>): Promise<CommandResult<K>> {
+  await sleep(latencyFor(name));
+  const handler = handlers[name] as unknown as (a: CommandArgs<K>) => CommandResult<K> | Promise<CommandResult<K>>;
+  return clone(await handler(args));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Background life: new requests, expiry, auto-approve end, a few reads.
+// ---------------------------------------------------------------------------------------------
+
+const MAX_PENDING = 12;
+
+function scheduleIncoming(): void {
+  const delay = 40_000 + Math.random() * 35_000;
+  window.setTimeout(() => {
+    void arrive().finally(scheduleIncoming);
+  }, delay);
+}
+
+async function arrive(): Promise<void> {
+  if (state.settings.server.paused) return;
+  if (state.actions.filter((a) => a.status === "pending").length >= MAX_PENDING) return;
+  const action = incomingAction(state.incomingIndex);
+  state.incomingIndex += 1;
+  action.expires_at = new Date(Date.now() + state.settings.approval.expire_hours * 3_600_000).toISOString();
+  state.actions.push(action);
+  logActivity({
+    api_key_id: action.api_key_id,
+    api_key_name: action.api_key_name,
+    kind: "read",
+    tool: action.tool.startsWith("mail") ? "mail_search" : "files_list",
+    summary: action.tool.startsWith("mail") ? "Cerca messaggi recenti in Studio/INBOX — 12 risultati" : "Elenca src in Sito Bianchi — 9 voci",
+    ok: true,
+    error: null,
+    duration_ms: 140,
+    action_id: null,
+  });
+  const tool = state.tools.find((t) => t.name === action.tool);
+  const key = state.apiKeys.find((k) => k.id === action.api_key_id);
+  const keyAuto = key?.scopes.approval === "auto_approve";
+  const alwaysAsk = key?.scopes.approval === "always_ask";
+  if (keyAuto || (!alwaysAsk && (isAutoApproveActive() || tool?.approval === "auto"))) {
+    await decideAndExecute(action, keyAuto ? "key" : "auto", null);
+    return;
+  }
+  emitQueue();
+}
+
+function sweep(): void {
+  const now = Date.now();
+  let changed = false;
+  for (const a of state.actions) {
+    if (a.status === "pending" && a.expires_at && Date.parse(a.expires_at) < now) {
+      a.status = "expired";
+      a.decided_by = "system";
+      a.decided_at = nowIso();
+      changed = true;
+    }
+  }
+  if (changed) emitQueue();
+  const until = state.settings.approval.auto_all_until;
+  if (until && until !== "forever" && Date.parse(until) <= now) setAutoAll(null);
+}
+
+if (typeof window !== "undefined") {
+  scheduleIncoming();
+  window.setInterval(sweep, 5_000);
+}

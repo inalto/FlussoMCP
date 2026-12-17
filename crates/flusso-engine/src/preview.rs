@@ -1,0 +1,556 @@
+//! Step 2 of the approval flow: validate the input of an executive tool, resolve its resource
+//! (with scope and write checks) and build the one-line `summary` (Italian) plus the structured
+//! `preview` the queue renders. Runs at enqueue time and again after the user edits arguments.
+
+use std::time::Duration;
+
+use flusso_core::backend::{FileKind, MailSummary, OutgoingMail, ReplyRequest};
+use flusso_core::models::{
+    ActionPreview, ApiKey, EmailPreview, EmailPreviewMode, FilePreview, FilePreviewOp, Folder, MailAccount,
+    MailAddress, OperationPreview, PreviewField, ResourceKind,
+};
+use serde_json::Value;
+
+use crate::access::{resolve_account, resolve_folder};
+use crate::args::{self, MailComposeArgs, MailReplyArgs, ReplyModeArg};
+use crate::catalog::names::*;
+use crate::describe::{count_label, human_size, truncate, truncate_text};
+use crate::engine::Inner;
+use crate::error::ToolError;
+
+/// Files larger than this are not diffed (only sizes are shown).
+pub const DIFF_MAX_BYTES: u64 = 512 * 1024;
+/// A diff longer than this is cut (`truncated = true`).
+const DIFF_MAX_CHARS: usize = 64 * 1024;
+const DIFF_MAX_LINES: usize = 1500;
+/// Email bodies in previews are cut to this many characters.
+const PREVIEW_BODY_MAX_CHARS: usize = 100_000;
+/// Max message subjects listed in move / flag / delete previews.
+const PREVIEW_MAX_ITEMS: usize = 50;
+
+/// The resource an action acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRef {
+    pub kind: ResourceKind,
+    pub id: String,
+    pub label: String,
+}
+
+/// Output of [`Inner::prepare`].
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub summary: String,
+    pub preview: Option<ActionPreview>,
+    pub resource: Option<ResourceRef>,
+}
+
+fn account_ref(a: &MailAccount) -> ResourceRef {
+    ResourceRef { kind: ResourceKind::MailAccount, id: a.id.clone(), label: a.name.clone() }
+}
+
+fn folder_ref(f: &Folder) -> ResourceRef {
+    ResourceRef { kind: ResourceKind::Folder, id: f.id.clone(), label: f.name.clone() }
+}
+
+fn field(label: &str, value: impl Into<String>, mono: bool) -> PreviewField {
+    PreviewField { label: label.to_owned(), value: value.into(), mono }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "sì" } else { "no" }
+}
+
+/// The account's sender address.
+pub fn sender(account: &MailAccount) -> MailAddress {
+    MailAddress { name: account.display_name.clone(), email: account.email.clone() }
+}
+
+/// Body with the account signature appended (standard `-- ` delimiter).
+pub fn with_signature(body: &str, account: &MailAccount, include: bool) -> String {
+    match account.signature.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sig) if include => format!("{}\n\n-- \n{sig}", body.trim_end()),
+        _ => body.to_owned(),
+    }
+}
+
+/// Builds the outgoing message of `mail_send` / `mail_save_draft` (deterministic: the same
+/// arguments always give the same message, so the executor rebuilds what was previewed).
+pub fn compose_outgoing(account: &MailAccount, a: &MailComposeArgs) -> Result<OutgoingMail, ToolError> {
+    Ok(OutgoingMail {
+        from: sender(account),
+        to: args::addresses(&a.to)?,
+        cc: args::addresses(&a.cc)?,
+        bcc: args::addresses(&a.bcc)?,
+        reply_to: args::addresses(&a.reply_to)?,
+        subject: a.subject.trim().to_owned(),
+        body_text: with_signature(&a.body, account, a.include_signature),
+        body_html: a.body_html.clone().filter(|h| !h.trim().is_empty()),
+        in_reply_to: None,
+        references: Vec::new(),
+        attachments: Vec::new(),
+    })
+}
+
+/// The `prepare_reply` request of `mail_reply`.
+pub fn reply_request(account: &MailAccount, a: &MailReplyArgs) -> Result<ReplyRequest, ToolError> {
+    Ok(ReplyRequest {
+        folder: a.folder.trim().to_owned(),
+        uid: a.uid,
+        mode: a.mode.into(),
+        body_text: with_signature(&a.body, account, a.include_signature),
+        body_html: a.body_html.clone().filter(|h| !h.trim().is_empty()),
+        to: args::addresses(&a.to)?,
+        cc: args::addresses(&a.cc)?,
+        bcc: args::addresses(&a.bcc)?,
+        quote_original: a.quote_original,
+        include_attachments: a.mode == ReplyModeArg::Forward && a.include_attachments,
+    })
+}
+
+fn first_recipient(list: &[MailAddress]) -> String {
+    match list {
+        [] => "nessun destinatario".into(),
+        [one] => one.name.clone().unwrap_or_else(|| one.email.clone()),
+        [one, rest @ ..] => {
+            format!("{} e altri {}", one.name.clone().unwrap_or_else(|| one.email.clone()), rest.len())
+        }
+    }
+}
+
+fn email_preview(
+    account: &MailAccount,
+    mail: &OutgoingMail,
+    mode: EmailPreviewMode,
+    original: Option<String>,
+) -> EmailPreview {
+    let (body_text, _) = truncate_text(&mail.body_text, PREVIEW_BODY_MAX_CHARS);
+    EmailPreview {
+        account_id: account.id.clone(),
+        account_label: account.name.clone(),
+        mode,
+        from: mail.from.clone(),
+        to: mail.to.clone(),
+        cc: mail.cc.clone(),
+        bcc: mail.bcc.clone(),
+        subject: mail.subject.clone(),
+        body_text,
+        body_html: mail.body_html.as_deref().map(|h| ammonia::clean(&truncate_text(h, PREVIEW_BODY_MAX_CHARS).0)),
+        attachments: mail
+            .attachments
+            .iter()
+            .map(|a| flusso_core::models::AttachmentPreview {
+                filename: a.filename.clone(),
+                content_type: Some(a.content_type.clone()),
+                size: Some(a.data.len() as u64),
+            })
+            .collect(),
+        original_subject: original,
+    }
+}
+
+fn strip_reply_prefix(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_lowercase();
+        let cut =
+            ["re:", "r:", "fwd:", "fw:", "i:", "inoltro:"].iter().find(|p| lower.starts_with(*p)).map(|p| p.len());
+        match cut {
+            Some(n) if s.is_char_boundary(n) => s = s[n..].trim_start(),
+            _ => return s.to_owned(),
+        }
+    }
+}
+
+fn mail_items(summaries: Option<Vec<MailSummary>>, uids: &[u32]) -> Vec<String> {
+    let mut items: Vec<String> = match summaries {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .map(|m| {
+                let from = m.from.as_ref().map(|f| f.name.clone().unwrap_or_else(|| f.email.clone()));
+                let subject =
+                    if m.subject.trim().is_empty() { "(senza oggetto)".to_owned() } else { truncate(&m.subject, 100) };
+                match from {
+                    Some(f) => format!("«{subject}» — {}", truncate(&f, 60)),
+                    None => format!("«{subject}»"),
+                }
+            })
+            .collect(),
+        _ => uids.iter().map(|u| format!("UID {u}")).collect(),
+    };
+    if items.len() > PREVIEW_MAX_ITEMS {
+        let more = items.len() - PREVIEW_MAX_ITEMS;
+        items.truncate(PREVIEW_MAX_ITEMS);
+        items.push(format!("… e altri {more}"));
+    }
+    items
+}
+
+/// Unified diff of two texts, cut to a reasonable size. Returns `(diff, truncated)`.
+pub fn unified_diff(path: &str, old: &str, new: &str) -> (String, bool) {
+    let mut cfg = similar::TextDiff::configure();
+    cfg.timeout(Duration::from_secs(2));
+    let diff = cfg.diff_lines(old, new);
+    let text = diff.unified_diff().context_radius(3).header(&format!("a/{path}"), &format!("b/{path}")).to_string();
+    let mut out = String::new();
+    let mut truncated = false;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if i >= DIFF_MAX_LINES || out.len() + line.len() > DIFF_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    (out, truncated)
+}
+
+fn as_text(data: &[u8]) -> Option<&str> {
+    std::str::from_utf8(data).ok().filter(|s| !s.contains('\0'))
+}
+
+impl Inner {
+    /// Validates and previews an executive call made with `key` (step 1 resource checks and
+    /// step 2 of DESIGN section 5).
+    pub(crate) async fn prepare(&self, key: &ApiKey, tool: &str, raw: &Value) -> Result<Prepared, ToolError> {
+        match tool {
+            MAIL_SEND | MAIL_SAVE_DRAFT => {
+                let a: MailComposeArgs = args::parse(raw)?;
+                let send = tool == MAIL_SEND;
+                a.validate(send)?;
+                let account = resolve_account(&self.store, key, &a.account)?;
+                if send && !account.can_send {
+                    return Err(ToolError::denied(format!(
+                        "the account '{}' is not allowed to send email (you can save a draft instead)",
+                        account.name
+                    )));
+                }
+                let mail = compose_outgoing(&account, &a)?;
+                let summary = if send {
+                    format!("Invia email a {} — «{}»", first_recipient(&mail.to), truncate(&mail.subject, 80))
+                } else {
+                    format!("Salva bozza «{}» in {}", truncate(&mail.subject, 80), account.name)
+                };
+                let mode = if send { EmailPreviewMode::New } else { EmailPreviewMode::Draft };
+                Ok(Prepared {
+                    summary: truncate(&summary, 200),
+                    preview: Some(ActionPreview::Email(email_preview(&account, &mail, mode, None))),
+                    resource: Some(account_ref(&account)),
+                })
+            }
+            MAIL_REPLY => {
+                let a: MailReplyArgs = args::parse(raw)?;
+                a.validate()?;
+                let account = resolve_account(&self.store, key, &a.account)?;
+                if !account.can_send {
+                    return Err(ToolError::denied(format!(
+                        "the account '{}' is not allowed to send email (you can save a draft instead)",
+                        account.name
+                    )));
+                }
+                let request = reply_request(&account, &a)?;
+                let secret = self.mail_secret(&account)?;
+                let mail = self.mail.prepare_reply(&account, &secret, &request).await?;
+                let original = self
+                    .mail
+                    .fetch_summaries(&account, &secret, &request.folder, &[a.uid])
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|m| m.subject)
+                    .unwrap_or_else(|| strip_reply_prefix(&mail.subject));
+                let (mode, verb) = match a.mode {
+                    ReplyModeArg::Reply => (EmailPreviewMode::Reply, "Rispondi a"),
+                    ReplyModeArg::ReplyAll => (EmailPreviewMode::ReplyAll, "Rispondi a tutti:"),
+                    ReplyModeArg::Forward => (EmailPreviewMode::Forward, "Inoltra a"),
+                };
+                let summary = format!("{verb} {} — «{}»", first_recipient(&mail.to), truncate(&mail.subject, 80));
+                Ok(Prepared {
+                    summary: truncate(&summary, 200),
+                    preview: Some(ActionPreview::Email(email_preview(&account, &mail, mode, Some(original)))),
+                    resource: Some(account_ref(&account)),
+                })
+            }
+            MAIL_MOVE => {
+                let a: args::MailMoveArgs = args::parse(raw)?;
+                a.validate()?;
+                let account = resolve_account(&self.store, key, &a.account)?;
+                let items = self.summaries_best_effort(&account, &a.folder, &a.uids).await;
+                let n = count_label(a.uids.len(), "email", "email");
+                Ok(Prepared {
+                    summary: truncate(
+                        &format!("Sposta {n} da {} a {} ({})", a.folder, a.destination, account.name),
+                        200,
+                    ),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: "Sposta email".into(),
+                        fields: vec![
+                            field("Account", &account.name, false),
+                            field("Da", &a.folder, true),
+                            field("A", &a.destination, true),
+                            field("Messaggi", a.uids.len().to_string(), false),
+                        ],
+                        items: mail_items(items, &a.uids),
+                        destructive: false,
+                    })),
+                    resource: Some(account_ref(&account)),
+                })
+            }
+            MAIL_SET_FLAGS => {
+                let a: args::MailFlagsArgs = args::parse(raw)?;
+                a.validate()?;
+                let account = resolve_account(&self.store, key, &a.account)?;
+                let items = self.summaries_best_effort(&account, &a.folder, &a.uids).await;
+                let mut what = Vec::new();
+                let mut fields = vec![field("Account", &account.name, false), field("Cartella", &a.folder, true)];
+                if let Some(s) = a.seen {
+                    what.push(if s { "lette" } else { "non lette" });
+                    fields.push(field("Letto", yes_no(s), false));
+                }
+                if let Some(f) = a.flagged {
+                    what.push(if f { "importanti" } else { "non importanti" });
+                    fields.push(field("Importante", yes_no(f), false));
+                }
+                let n = count_label(a.uids.len(), "email", "email");
+                Ok(Prepared {
+                    summary: truncate(&format!("Segna {n} come {} ({})", what.join(" e "), account.name), 200),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: "Cambia stato delle email".into(),
+                        fields,
+                        items: mail_items(items, &a.uids),
+                        destructive: false,
+                    })),
+                    resource: Some(account_ref(&account)),
+                })
+            }
+            MAIL_DELETE => {
+                let a: args::MailDeleteArgs = args::parse(raw)?;
+                a.validate()?;
+                let account = resolve_account(&self.store, key, &a.account)?;
+                let items = self.summaries_best_effort(&account, &a.folder, &a.uids).await;
+                let n = count_label(a.uids.len(), "email", "email");
+                Ok(Prepared {
+                    summary: truncate(&format!("Elimina {n} da {} ({}) — nel cestino", a.folder, account.name), 200),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: "Elimina email (spostate nel cestino)".into(),
+                        fields: vec![
+                            field("Account", &account.name, false),
+                            field("Cartella", &a.folder, true),
+                            field("Messaggi", a.uids.len().to_string(), false),
+                        ],
+                        items: mail_items(items, &a.uids),
+                        destructive: true,
+                    })),
+                    resource: Some(account_ref(&account)),
+                })
+            }
+            FILES_WRITE => {
+                let a: args::FilesWriteArgs = args::parse(raw)?;
+                let (path, data) = a.decode()?;
+                let folder = resolve_folder(&self.store, key, &a.folder, true)?;
+                let handle = self.folder_handle(&folder)?;
+                let ctx = handle.ctx();
+                let existing = self.storage.stat(&ctx, &path).await?;
+                let (operation, old_size, old_data) = match &existing {
+                    Some(e) if e.kind == FileKind::Dir => {
+                        return Err(ToolError::invalid(format!("'{path}' is a directory, not a file")));
+                    }
+                    Some(_) if !a.overwrite => {
+                        return Err(ToolError::Backend(flusso_core::BackendError::AlreadyExists(format!(
+                            "'{path}' already exists; call again with overwrite: true to replace it"
+                        ))));
+                    }
+                    Some(e) => {
+                        let size = e.size;
+                        let old = if size.is_none_or(|s| s <= DIFF_MAX_BYTES) {
+                            let bytes = self.storage.read(&ctx, &path, DIFF_MAX_BYTES + 1).await?;
+                            (!bytes.truncated).then_some(bytes.data)
+                        } else {
+                            None
+                        };
+                        (FilePreviewOp::Overwrite, size.or(old.as_ref().map(|d| d.len() as u64)), old)
+                    }
+                    None => (FilePreviewOp::Create, None, Some(Vec::new())),
+                };
+                let new_text = as_text(&data);
+                let old_text = old_data.as_deref().and_then(as_text);
+                let is_binary = new_text.is_none() || (old_data.is_some() && old_text.is_none());
+                let (diff, truncated) = match (old_text, new_text) {
+                    (Some(o), Some(n)) if !is_binary && data.len() as u64 <= DIFF_MAX_BYTES => {
+                        let (d, t) = unified_diff(&path, o, n);
+                        (Some(d), t)
+                    }
+                    _ => (None, false),
+                };
+                let verb = match operation {
+                    FilePreviewOp::Create => "Crea il file",
+                    FilePreviewOp::Overwrite => "Sovrascrivi il file",
+                };
+                let unchanged = old_data.as_deref() == Some(data.as_slice()) && operation == FilePreviewOp::Overwrite;
+                let mut summary = format!("{verb} {path} in {} ({})", folder.name, human_size(data.len() as u64));
+                if unchanged {
+                    summary.push_str(" — contenuto identico");
+                }
+                Ok(Prepared {
+                    summary: truncate(&summary, 200),
+                    preview: Some(ActionPreview::File(FilePreview {
+                        folder_id: folder.id.clone(),
+                        folder_label: folder.name.clone(),
+                        path,
+                        operation,
+                        old_size,
+                        new_size: data.len() as u64,
+                        is_binary,
+                        diff,
+                        truncated,
+                    })),
+                    resource: Some(folder_ref(&folder)),
+                })
+            }
+            FILES_MKDIR => {
+                let a: args::FilesMkdirArgs = args::parse(raw)?;
+                let path = args::rel_path(&a.path, false)?;
+                let folder = resolve_folder(&self.store, key, &a.folder, true)?;
+                let handle = self.folder_handle(&folder)?;
+                if let Some(e) = self.storage.stat(&handle.ctx(), &path).await? {
+                    let what = if e.kind == FileKind::Dir { "directory" } else { "file" };
+                    return Err(ToolError::Backend(flusso_core::BackendError::AlreadyExists(format!(
+                        "a {what} named '{path}' already exists"
+                    ))));
+                }
+                Ok(Prepared {
+                    summary: truncate(&format!("Crea la cartella {path} in {}", folder.name), 200),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: "Crea cartella".into(),
+                        fields: vec![
+                            field("Cartella", &folder.name, false),
+                            field("Percorso", &path, true),
+                            field("Crea cartelle intermedie", yes_no(a.parents), false),
+                        ],
+                        items: vec![],
+                        destructive: false,
+                    })),
+                    resource: Some(folder_ref(&folder)),
+                })
+            }
+            FILES_MOVE => {
+                let a: args::FilesMoveArgs = args::parse(raw)?;
+                let from = args::rel_path(&a.from, false)?;
+                let to = args::rel_path(&a.to, false)?;
+                if from == to {
+                    return Err(ToolError::invalid("source and destination are the same path"));
+                }
+                if to.starts_with(&format!("{from}/")) {
+                    return Err(ToolError::invalid("a directory cannot be moved inside itself"));
+                }
+                let folder = resolve_folder(&self.store, key, &a.folder, true)?;
+                let handle = self.folder_handle(&folder)?;
+                let ctx = handle.ctx();
+                let source = self
+                    .storage
+                    .stat(&ctx, &from)
+                    .await?
+                    .ok_or_else(|| ToolError::not_found(format!("'{from}' does not exist")))?;
+                let dest = self.storage.stat(&ctx, &to).await?;
+                if dest.is_some() && !a.overwrite {
+                    return Err(ToolError::Backend(flusso_core::BackendError::AlreadyExists(format!(
+                        "'{to}' already exists; call again with overwrite: true to replace it"
+                    ))));
+                }
+                let kind = if source.kind == FileKind::Dir { "cartella" } else { "file" };
+                let mut fields = vec![
+                    field("Cartella", &folder.name, false),
+                    field("Da", &from, true),
+                    field("A", &to, true),
+                    field("Tipo", kind, false),
+                ];
+                if dest.is_some() {
+                    fields.push(field("Sovrascrive", "sì, la destinazione esistente verrà sostituita", false));
+                }
+                let summary =
+                    if flusso_core::backend::parent_rel_path(&from) == flusso_core::backend::parent_rel_path(&to) {
+                        format!("Rinomina {from} in {} ({})", flusso_core::backend::file_name_of(&to), folder.name)
+                    } else {
+                        format!("Sposta {from} → {to} ({})", folder.name)
+                    };
+                Ok(Prepared {
+                    summary: truncate(&summary, 200),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: "Sposta o rinomina".into(),
+                        fields,
+                        items: vec![],
+                        destructive: dest.is_some(),
+                    })),
+                    resource: Some(folder_ref(&folder)),
+                })
+            }
+            FILES_DELETE => {
+                let a: args::FilesDeleteArgs = args::parse(raw)?;
+                let path = args::rel_path(&a.path, false)?;
+                let folder = resolve_folder(&self.store, key, &a.folder, true)?;
+                let handle = self.folder_handle(&folder)?;
+                let entry = self
+                    .storage
+                    .stat(&handle.ctx(), &path)
+                    .await?
+                    .ok_or_else(|| ToolError::not_found(format!("'{path}' does not exist")))?;
+                let is_dir = entry.kind == FileKind::Dir;
+                let mut fields = vec![
+                    field("Cartella", &folder.name, false),
+                    field("Percorso", &path, true),
+                    field("Tipo", if is_dir { "cartella" } else { "file" }, false),
+                ];
+                if let Some(s) = entry.size.filter(|_| !is_dir) {
+                    fields.push(field("Dimensione", human_size(s), false));
+                }
+                if is_dir {
+                    fields.push(field("Con tutto il contenuto", yes_no(a.recursive), false));
+                }
+                let what = if is_dir { "la cartella" } else { "il file" };
+                Ok(Prepared {
+                    summary: truncate(&format!("Elimina {what} {path} da {}", folder.name), 200),
+                    preview: Some(ActionPreview::Operation(OperationPreview {
+                        title: if is_dir { "Elimina cartella".into() } else { "Elimina file".into() },
+                        fields,
+                        items: vec![],
+                        destructive: true,
+                    })),
+                    resource: Some(folder_ref(&folder)),
+                })
+            }
+            other => Err(ToolError::invalid(format!("{other} is not an executive tool"))),
+        }
+    }
+
+    async fn summaries_best_effort(
+        &self,
+        account: &MailAccount,
+        folder: &str,
+        uids: &[u32],
+    ) -> Option<Vec<MailSummary>> {
+        let secret = self.mail_secret(account).ok()?;
+        let wanted = &uids[..uids.len().min(PREVIEW_MAX_ITEMS)];
+        match self.mail.fetch_summaries(account, &secret, folder, wanted).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::debug!(error = %e, "message summaries unavailable for the preview");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_shapes() {
+        let (d, t) = unified_diff("a.txt", "uno\ndue\n", "uno\ntre\n");
+        assert!(!t);
+        assert!(d.contains("--- a/a.txt") && d.contains("+++ b/a.txt"));
+        assert!(d.contains("-due") && d.contains("+tre"));
+        let big: String = (0..5000).map(|i| format!("riga {i}\n")).collect();
+        let (d, t) = unified_diff("b.txt", "", &big);
+        assert!(t && d.len() <= DIFF_MAX_CHARS);
+        assert_eq!(strip_reply_prefix("Re: R: Fwd: Ciao"), "Ciao");
+    }
+}

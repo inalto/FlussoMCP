@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Tauri 2 system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            build-essential \
+            libxdo-dev \
+            patchelf
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (typecheck included)
+        run: npm run build
+
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: i18n dictionaries (it/en parity)
+        run: npm run check:i18n
+
+      - name: Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace (+ dump of the real JSON shapes)
+        shell: bash
+        run: FLUSSO_CONTRACT_DUMP=target/contract.json cargo test --workspace
+
+      - name: Backend JSON matches src/lib/api/types.ts
+        run: node scripts/check-contract.mjs target/contract.json
+
+      - name: Headless server + flusso-bridge smoke test
+        shell: bash
+        run: |
+          cargo build -p flusso-bridge
+          BRIDGE=target/debug/flusso-bridge
+          if [ "$RUNNER_OS" = "Windows" ]; then BRIDGE="$BRIDGE.exe"; fi
+          cargo run -p flusso-engine --example headless -- --bridge "$BRIDGE"
