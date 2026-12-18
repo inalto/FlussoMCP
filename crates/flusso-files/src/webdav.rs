@@ -386,9 +386,13 @@ impl<'a> Dav<'a> {
             return Err(BackendError::InvalidInput("a directory cannot be moved inside itself".into()));
         }
         let src = self.stat_item(&from).await?.ok_or_else(|| BackendError::NotFound(from.clone()))?;
+        // A case-only rename on a case-insensitive server finds the source itself at `to`: that
+        // is not an existing destination. On a case-sensitive server (Nextcloud) `to` can be a
+        // different item ("reports" file vs "Reports" folder) and gets the normal checks.
         let case_only = from.to_lowercase() == to.to_lowercase();
+        let same_href = |a: &DavItem, b: &DavItem| a.href.trim_end_matches('/') == b.href.trim_end_matches('/');
         if let Some(dest) = self.stat_item(&to).await?
-            && !case_only
+            && !(case_only && same_href(&dest, &src) && dest.is_dir == src.is_dir)
         {
             if !overwrite {
                 return Err(BackendError::AlreadyExists(to));

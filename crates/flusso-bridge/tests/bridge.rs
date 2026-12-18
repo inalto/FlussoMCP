@@ -3,7 +3,9 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use flusso_bridge::{Bridge, Config, ERR_AUTH, ERR_PARSE, ERR_UNREACHABLE, run};
+use std::time::Duration;
+
+use flusso_bridge::{Bridge, Config, ERR_AUTH, ERR_PARSE, ERR_TIMEOUT, ERR_UNREACHABLE, run};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -186,6 +188,31 @@ async fn unreachable_server_answers_requests_with_an_error() {
     assert_eq!(value["id"], 3);
     assert_eq!(value["error"]["code"], ERR_UNREACHABLE);
     assert!(value["error"]["message"].as_str().expect("message").contains("avvia"));
+}
+
+#[tokio::test]
+async fn slow_server_timeout_is_not_reported_as_unreachable() {
+    // Accepts the connection and reads the request, but never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            held.push(stream);
+        }
+    });
+    let config = Config { url: format!("http://{addr}/mcp"), key: Some(KEY.to_owned()) };
+    let bridge = Bridge::with_request_timeout(config, Duration::from_millis(300)).expect("client");
+
+    let out = bridge.handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call"}"#).await.expect("answer");
+
+    let value = parse(&out);
+    assert_eq!(value["id"], 4);
+    assert_eq!(value["error"]["code"], ERR_TIMEOUT);
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(message.contains("flusso_action_status"), "{message}");
+    assert!(!message.contains("avvia"), "{message}");
 }
 
 #[tokio::test]

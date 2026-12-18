@@ -240,6 +240,13 @@ impl LocalRoot {
         if rel.is_empty() {
             return Err(BackendError::InvalidInput("a file name is required".into()));
         }
+        // An (in-root, checked by resolve) symlink is written through, like the preview and
+        // stat describe it: the rename below would otherwise replace the link itself and leave
+        // its target untouched.
+        let full = match fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_symlink() => fs::canonicalize(&full).map_err(|e| io_error(e, &rel))?,
+            _ => full,
+        };
         let parent = full.parent().ok_or_else(|| BackendError::InvalidInput("a file name is required".into()))?;
         match fs::metadata(&full) {
             Ok(meta) if meta.is_dir() => {
@@ -264,11 +271,13 @@ impl LocalRoot {
             Err(e) => return Err(io_error(e, &rel)),
         }
         // Atomic write: temp file in the same directory, flushed, then renamed over the target.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".flusso-tmp-")
-            .suffix(".part")
-            .tempfile_in(parent)
-            .map_err(|e| io_error(e, &rel))?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".flusso-tmp-").suffix(".part");
+        // A new file gets the usual 0666 & !umask (like any program creating a file), not the
+        // private 0600 of temporary files; a replaced file keeps its own mode (below).
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        let mut tmp = builder.tempfile_in(parent).map_err(|e| io_error(e, &rel))?;
         tmp.write_all(data).map_err(|e| io_error(e, &rel))?;
         tmp.as_file().sync_all().map_err(|e| io_error(e, &rel))?;
         #[cfg(unix)]

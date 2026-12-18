@@ -222,26 +222,6 @@ pub fn envelope_recipients(mail: &OutgoingMail) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Signature
-// ---------------------------------------------------------------------------------------------
-
-/// Appends the account signature unless the body already contains it (a reply prepared by
-/// [`compose_reply`] carries it above the quote).
-pub fn apply_signature(mail: &mut OutgoingMail, signature: Option<&str>) {
-    let Some(sig) = signature.map(str::trim).filter(|s| !s.is_empty()) else { return };
-    if !mail.body_text.contains(sig) {
-        let body = mail.body_text.trim_end().to_string();
-        mail.body_text = if body.is_empty() { format!("-- \n{sig}") } else { format!("{body}\n\n-- \n{sig}") };
-    }
-    if let Some(html) = mail.body_html.as_mut() {
-        let sig_html = text::text_to_html(sig);
-        if !html.contains(&sig_html) {
-            html.push_str(&format!("<br>\n-- <br>\n{sig_html}"));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Reply / forward
 // ---------------------------------------------------------------------------------------------
 
@@ -304,12 +284,13 @@ fn format_date(m: &MailMessage) -> String {
 /// Builds a reply, reply-all or forward from the original message (pure: no network).
 ///
 /// `own` is the account address; it is never added as a recipient. `forwarded_attachments`
-/// are the already downloaded attachments to include in a forward.
+/// are the already downloaded attachments to include in a forward. The signature is not added
+/// here: the engine puts it in `req.body_text` / `req.body_html` when the AI asked for it, so the
+/// approved preview is exactly what is sent.
 pub fn compose_reply(
     original: &MailMessage,
     req: &ReplyRequest,
     own: &MailAddress,
-    signature: Option<&str>,
     forwarded_attachments: Vec<OutgoingAttachment>,
 ) -> BackendResult<OutgoingMail> {
     let exclude = [own.email.as_str()];
@@ -388,14 +369,8 @@ pub fn compose_reply(
         (original.summary.message_id.clone(), refs)
     };
 
-    // Body text: new text, signature, then the quoted / forwarded original.
-    let sig = signature.map(str::trim).filter(|s| !s.is_empty());
+    // Body text: new text (with the signature, if any), then the quoted / forwarded original.
     let mut body_text = req.body_text.trim_end().to_string();
-    if let Some(s) = sig
-        && !body_text.contains(s)
-    {
-        body_text.push_str(&format!("\n\n-- \n{s}"));
-    }
     let (original_text, cut) = text::truncate_chars(original.body_text.as_deref().unwrap_or(""), MAX_QUOTED_CHARS);
     let quoted_text = if cut { format!("{original_text}\n[quoted text truncated]") } else { original_text };
 
@@ -422,12 +397,6 @@ pub fn compose_reply(
 
     let body_html = req.body_html.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|html| {
         let mut out = html.to_string();
-        if let Some(s) = sig {
-            let sig_html = text::text_to_html(s);
-            if !out.contains(&sig_html) {
-                out.push_str(&format!("<br>\n-- <br>\n{sig_html}"));
-            }
-        }
         if req.quote_original {
             match req.mode {
                 ReplyMode::Forward => out.push_str(&format!(
@@ -568,7 +537,7 @@ mod tests {
     #[test]
     fn reply_goes_to_sender_and_threads() {
         let own = addr(Some("Me"), "me@example.com");
-        let m = compose_reply(&original(), &req(ReplyMode::Reply), &own, None, vec![]).unwrap();
+        let m = compose_reply(&original(), &req(ReplyMode::Reply), &own, vec![]).unwrap();
         assert_eq!(m.to, vec![addr(Some("Alice"), "alice@example.org")]);
         assert!(m.cc.is_empty());
         assert_eq!(m.subject, "Re: Budget");
@@ -584,7 +553,7 @@ mod tests {
         let mut o = original();
         o.reply_to = vec![addr(None, "list@example.org")];
         let own = addr(None, "me@example.com");
-        let m = compose_reply(&o, &req(ReplyMode::Reply), &own, None, vec![]).unwrap();
+        let m = compose_reply(&o, &req(ReplyMode::Reply), &own, vec![]).unwrap();
         assert_eq!(m.to, vec![addr(None, "list@example.org")]);
     }
 
@@ -593,7 +562,7 @@ mod tests {
         let own = addr(None, "me@example.com");
         let mut r = req(ReplyMode::ReplyAll);
         r.cc = vec![addr(None, "dave@example.org"), addr(None, "alice@example.org")];
-        let m = compose_reply(&original(), &r, &own, None, vec![]).unwrap();
+        let m = compose_reply(&original(), &r, &own, vec![]).unwrap();
         let to: Vec<&str> = m.to.iter().map(|a| a.email.as_str()).collect();
         let cc: Vec<&str> = m.cc.iter().map(|a| a.email.as_str()).collect();
         assert_eq!(to, vec!["alice@example.org", "bob@example.org"]);
@@ -605,20 +574,20 @@ mod tests {
         let mut o = original();
         o.summary.from = Some(addr(None, "me@example.com"));
         let own = addr(None, "me@example.com");
-        let m = compose_reply(&o, &req(ReplyMode::Reply), &own, None, vec![]).unwrap();
+        let m = compose_reply(&o, &req(ReplyMode::Reply), &own, vec![]).unwrap();
         assert_eq!(m.to, vec![addr(Some("Bob"), "bob@example.org")]);
     }
 
     #[test]
     fn forward_needs_recipients_and_has_no_threading() {
         let own = addr(None, "me@example.com");
-        assert!(compose_reply(&original(), &req(ReplyMode::Forward), &own, None, vec![]).is_err());
+        assert!(compose_reply(&original(), &req(ReplyMode::Forward), &own, vec![]).is_err());
         let mut r = req(ReplyMode::Forward);
         r.to = vec![addr(None, "zed@example.net")];
         r.include_attachments = true;
         let att =
             OutgoingAttachment { filename: "a.txt".into(), content_type: "text/plain".into(), data: b"x".to_vec() };
-        let m = compose_reply(&original(), &r, &own, None, vec![att]).unwrap();
+        let m = compose_reply(&original(), &r, &own, vec![att]).unwrap();
         assert_eq!(m.subject, "Fwd: Budget");
         assert!(m.in_reply_to.is_none() && m.references.is_empty());
         assert!(m.body_text.contains("---------- Forwarded message ----------"));
@@ -634,7 +603,7 @@ mod tests {
         let mut r = req(ReplyMode::Forward);
         r.to = vec![addr(None, "zed@example.net")];
         let att = OutgoingAttachment { filename: "a.txt".into(), content_type: "text/plain".into(), data: vec![1] };
-        let m = compose_reply(&original(), &r, &own, None, vec![att]).unwrap();
+        let m = compose_reply(&original(), &r, &own, vec![att]).unwrap();
         assert!(m.attachments.is_empty());
     }
 
@@ -649,15 +618,21 @@ mod tests {
     }
 
     #[test]
-    fn signature_sits_above_the_quote_and_is_not_duplicated() {
+    fn reply_keeps_the_given_text_above_the_quote_and_adds_no_signature() {
         let own = addr(None, "me@example.com");
-        let m = compose_reply(&original(), &req(ReplyMode::Reply), &own, Some("Me\nExample Inc."), vec![]).unwrap();
+        let mut r = req(ReplyMode::Reply);
+        r.body_text = "Thanks\n\n-- \nMe\nExample Inc.".into();
+        let m = compose_reply(&original(), &r, &own, vec![]).unwrap();
         let sig_pos = m.body_text.find("-- \nMe\nExample Inc.").unwrap();
         let quote_pos = m.body_text.find("wrote:").unwrap();
         assert!(sig_pos < quote_pos);
-        let mut again = m.clone();
-        apply_signature(&mut again, Some("Me\nExample Inc."));
-        assert_eq!(again.body_text, m.body_text);
+        assert_eq!(m.body_text.matches("Example Inc.").count(), 1);
+
+        let mut plain = req(ReplyMode::Reply);
+        plain.body_html = Some("<p>Hi</p>".into());
+        let m = compose_reply(&original(), &plain, &own, vec![]).unwrap();
+        assert!(!m.body_text.contains("-- \n"), "no signature unless the engine put one: {}", m.body_text);
+        assert!(!m.body_html.unwrap().contains("-- <br>"));
     }
 
     #[test]
@@ -667,20 +642,11 @@ mod tests {
         let own = addr(None, "me@example.com");
         let mut r = req(ReplyMode::Reply);
         r.body_html = Some("<p>Thanks!</p>".into());
-        let m = compose_reply(&o, &r, &own, None, vec![]).unwrap();
+        let m = compose_reply(&o, &r, &own, vec![]).unwrap();
         let html = m.body_html.unwrap();
         assert!(html.starts_with("<p>Thanks!</p>"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt; &amp; more"));
         assert!(html.contains("<blockquote"));
-    }
-
-    #[test]
-    fn send_signature_is_appended_once() {
-        let mut m = simple_mail();
-        apply_signature(&mut m, Some("Cheers\nMe"));
-        assert_eq!(m.body_text, "Body\n\n-- \nCheers\nMe");
-        apply_signature(&mut m, Some("Cheers\nMe"));
-        assert_eq!(m.body_text, "Body\n\n-- \nCheers\nMe");
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! Access tokens are refreshed automatically (before expiry, and once more on a 401); every
 //! refreshed credential is handed to the [`SecretSink`] right away.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,11 @@ const SEARCH_MAX_CANDIDATES: usize = 2_000;
 const SEARCH_MAX_LOOKUPS: usize = 300;
 const SEARCH_TIME_BUDGET: Duration = Duration::from_secs(20);
 const SEARCH_MAX_DEPTH: usize = 32;
+/// Most folders a name search lists (breadth first from the start folder).
+const SEARCH_MAX_FOLDERS: usize = 500;
+/// MIME reported for an exported Google Sheet: the CSV export holds only the first sheet, and
+/// the parameter says so to whoever reads the file.
+const SHEET_EXPORT_MIME: &str = "text/csv; x-export=first-sheet-only";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -456,7 +461,11 @@ impl<'a> Drive<'a> {
                     file.mime_type
                 ))
             })?;
-            entry.mime = Some(export.to_owned());
+            entry.mime = Some(if file.mime_type == "application/vnd.google-apps.spreadsheet" {
+                SHEET_EXPORT_MIME.to_owned()
+            } else {
+                export.to_owned()
+            });
             let url = self.api(&format!("/files/{}/export", file.id));
             self.send(|t| {
                 self.client.get(&url).bearer_auth(t).query(&[("mimeType", export)]).timeout(http::transfer_timeout(cap))
@@ -668,6 +677,7 @@ impl<'a> Drive<'a> {
             other => other,
         })?;
         let new_name = file_name_of(&to).to_owned();
+        let mut replaced = None;
         if let Some(dest) = pick(self.children_named(&dest_parent.id, &new_name).await?, &new_name, false)
             && dest.id != src.file.id
         {
@@ -677,7 +687,8 @@ impl<'a> Drive<'a> {
             if dest.is_folder() || src.file.is_folder() {
                 return Err(BackendError::AlreadyExists(format!("{to} exists and folders are never overwritten")));
             }
-            self.trash(&dest.id, &to).await?;
+            // Trashed only after the move succeeded: a failed move leaves the destination alone.
+            replaced = Some(dest.id);
         }
         let old_parent = match src.parent_id.as_deref() {
             Some(p) if p == self.root_id && p == "root" => self.real_root_id().await?,
@@ -702,6 +713,14 @@ impl<'a> Drive<'a> {
             })
             .await?;
         let file: DriveFile = self.json(resp, &from).await?;
+        if let Some(old) = replaced
+            && let Err(e) = self.trash(&old, &to).await
+        {
+            return Err(BackendError::Other(format!(
+                "{from} was moved to {to}, but the file that was there could not be moved to the trash ({e}): \
+                 the folder now holds two files with that name"
+            )));
+        }
         Ok(self.entry(&file, &to))
     }
 
@@ -745,13 +764,15 @@ impl<'a> Drive<'a> {
         let start = self.resolve_dir(&start_rel, false).await?;
         let hint = q_escape(matcher.literal_hint());
         let full_text = query.content && !matcher.is_glob();
-        let q = if full_text {
-            format!("(name contains '{hint}' or fullText contains '{hint}') and trashed = false")
-        } else {
-            format!("name contains '{hint}' and trashed = false")
-        };
-        let corpora = start.drive_id.as_deref().map(|d| ("drive", d));
         let cap = names::result_cap(query.max_results);
+        if !full_text {
+            // Drive's `name contains` matches word prefixes only ("port" never finds
+            // "Report.docx") and runs over the whole Drive: walk the subtree instead, matching
+            // names locally like the other backends.
+            return self.search_tree(&matcher, &start.id, &start_rel, cap).await;
+        }
+        let q = format!("(name contains '{hint}' or fullText contains '{hint}') and trashed = false");
+        let corpora = start.drive_id.as_deref().map(|d| ("drive", d));
         let deadline = Instant::now() + SEARCH_TIME_BUDGET;
         let mut cache: HashMap<String, Option<(String, Option<String>)>> = HashMap::new();
         let mut lookups = 0usize;
@@ -782,6 +803,53 @@ impl<'a> Drive<'a> {
             match page.next_page_token {
                 Some(t) => page_token = Some(t),
                 None => break,
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Name search by listing the subtree breadth first (bounded by [`SEARCH_MAX_FOLDERS`] and
+    /// [`SEARCH_TIME_BUDGET`]).
+    async fn search_tree(
+        &self,
+        matcher: &NameMatcher,
+        start_id: &str,
+        start_rel: &str,
+        cap: usize,
+    ) -> BackendResult<Vec<FileSearchHit>> {
+        let deadline = Instant::now() + SEARCH_TIME_BUDGET;
+        let mut queue: VecDeque<(String, String)> = VecDeque::from([(start_id.to_owned(), start_rel.to_owned())]);
+        let mut listed = 0usize;
+        let mut hits = Vec::new();
+        while let Some((id, rel)) = queue.pop_front() {
+            listed += 1;
+            if listed > SEARCH_MAX_FOLDERS || Instant::now() > deadline {
+                tracing::info!(folders = listed - 1, "Drive name search stopped at its budget: results may be partial");
+                break;
+            }
+            let q = format!("'{}' in parents and trashed = false", q_escape(&id));
+            let mut page_token: Option<String> = None;
+            loop {
+                let page = self.list_page(&q, page_token.as_deref(), 1000, None).await?;
+                for file in &page.files {
+                    if !names::is_addressable_name(&file.name) {
+                        continue;
+                    }
+                    let path = join_rel_path(&rel, &file.name);
+                    if file.is_folder() {
+                        queue.push_back((file.id.clone(), path.clone()));
+                    }
+                    if matcher.matches(&file.name) {
+                        hits.push(FileSearchHit { entry: self.entry(file, &path), line: None, snippet: None });
+                        if hits.len() >= cap {
+                            return Ok(hits);
+                        }
+                    }
+                }
+                match page.next_page_token {
+                    Some(t) => page_token = Some(t),
+                    None => break,
+                }
             }
         }
         Ok(hits)

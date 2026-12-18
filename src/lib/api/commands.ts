@@ -49,6 +49,7 @@ import type {
   Page,
   RestoreScheduled,
   RuleFromAction,
+  RuleFromActionResult,
   SavedFile,
   ServerInfo,
   ServerStatus,
@@ -84,7 +85,7 @@ export interface Commands {
   actions_approve_bulk: { args: { ids: string[] }; result: BulkResult };
   actions_reject_bulk: { args: { ids: string[]; note?: string | null }; result: BulkResult };
   /** "Approva sempre azioni come questa": creates a rule and approves this action too. */
-  action_create_rule: { args: { id: string; how: RuleFromAction }; result: AutoRule };
+  action_create_rule: { args: { id: string; how: RuleFromAction }; result: RuleFromActionResult };
   /** Global auto-approve switch (15 min / 1 hour / until turned off / off). */
   auto_approve_set: { args: { duration: AutoApproveDuration }; result: Settings };
   /** Pause (stop serving tool calls) / resume the MCP server. */

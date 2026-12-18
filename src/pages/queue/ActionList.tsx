@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Ban, CheckCheck, KeyRound, X } from "lucide-react";
+import { AlertOctagon, Ban, CheckCheck, KeyRound, X } from "lucide-react";
+import { isPermanentDelete } from "@/lib/rules";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n";
 import { useNow } from "@/lib/hooks";
@@ -139,6 +140,7 @@ function ActionRow({
   const now = useNow(15_000);
   const meta = toolMeta(action.tool);
   const inFlight = action.status === "executing" || action.status === "approved";
+  const permanent = isPermanentDelete(action) && !history;
   return (
     <div
       data-id={action.id}
@@ -152,12 +154,13 @@ function ActionRow({
       className={cn(
         "group relative flex cursor-default gap-3 border-b border-border/70 py-3 pr-4 pl-4 transition-colors duration-(--duration-fast)",
         focused ? "bg-surface" : "hover:bg-surface/60",
+        permanent && (focused ? "bg-danger-soft" : "bg-danger-soft/60 hover:bg-danger-soft"),
         checked && "bg-primary-soft hover:bg-primary-soft",
         fresh && "animate-highlight",
         inFlight && "opacity-75",
       )}
     >
-      {focused ? <span className="absolute inset-y-0 left-0 w-[3px] bg-primary" aria-hidden /> : null}
+      {focused || permanent ? <span className={cn("absolute inset-y-0 left-0 w-[3px]", permanent ? "bg-danger" : "bg-primary")} aria-hidden /> : null}
       <div className="relative mt-0.5">
         <ActionIcon tool={action.tool} className={cn(showCheckbox && selectable && "opacity-0")} />
         {selectable ? (
@@ -184,6 +187,11 @@ function ActionRow({
         </div>
         <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-fg-subtle">
           {history || inFlight ? <StatusBadge status={action.status} /> : null}
+          {permanent ? (
+            <Badge tone="danger" size="sm" icon={<AlertOctagon />} className="shrink-0">
+              {t("operation.permanent")}
+            </Badge>
+          ) : null}
           {action.api_key_name ? (
             <span className="flex min-w-0 items-center gap-1 truncate">
               <KeyRound className="size-3 shrink-0" />

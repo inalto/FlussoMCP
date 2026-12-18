@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRight, Columns2, FileWarning, Paperclip, Rows3, WrapText } from "lucide-react";
+import { AlertOctagon, AlertTriangle, ArrowRight, Columns2, CornerUpLeft, FileWarning, Paperclip, Rows3, WrapText } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n";
 import { formatBytes } from "@/lib/format";
@@ -73,17 +73,27 @@ function TextBody({ text }: { text: string }) {
   );
 }
 
-/** Sanitized HTML from the backend, isolated in a sandboxed iframe (no scripts, no network). */
+/**
+ * The HTML that will be sent (already sanitized by the backend), isolated in a sandboxed iframe:
+ * no `allow-scripts` (nothing runs; same-origin is kept only to measure the height), no forms,
+ * popups or top navigation, and a CSP that blocks every network load (only inline styles and
+ * data: images). Link clicks are swallowed so the frame never navigates to a remote page.
+ */
 function HtmlBody({ html }: { html: string }) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(160);
-  const doc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>body{margin:0;font:14px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;color:#1c232e;background:#fff;word-wrap:break-word}img{max-width:100%;height:auto}blockquote{border-left:2px solid #cdd3db;margin:4px 0;padding-left:12px;color:#5b6573}a{color:#0b6e79}</style></head><body>${html}</body></html>`;
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"><style>body{margin:0;font:14px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;color:#1c232e;background:#fff;word-wrap:break-word}img{max-width:100%;height:auto}blockquote{border-left:2px solid #cdd3db;margin:4px 0;padding-left:12px;color:#5b6573}a{color:#0b6e79}</style></head><body>${html}</body></html>`;
   useEffect(() => {
     const frame = ref.current;
     if (!frame) return;
     const measure = () => {
-      const h = frame.contentDocument?.documentElement.scrollHeight;
+      const d = frame.contentDocument;
+      const h = d?.documentElement.scrollHeight;
       if (h) setHeight(Math.min(Math.max(h + 4, 80), 2000));
+      // Preview only: following a link would load a remote page inside the frame.
+      d?.addEventListener("click", (e) => {
+        if ((e.target as Element | null)?.closest?.("a, area")) e.preventDefault();
+      });
     };
     frame.addEventListener("load", measure);
     return () => frame.removeEventListener("load", measure);
@@ -138,6 +148,20 @@ export function EmailPreviewView({ preview }: { preview: EmailPreview }) {
                 </dd>
               </div>
             ))}
+          {preview.reply_to.length > 0 ? (
+            <>
+              <dt className="flex items-center gap-1 text-pending-fg" title={t("email.replyToHint")}>
+                <CornerUpLeft className="size-3.5 shrink-0" aria-hidden />
+                {t("email.replyTo")}
+              </dt>
+              <dd className="min-w-0">
+                <span className="selectable">
+                  <AddressList list={preview.reply_to} />
+                </span>
+                <span className="mt-0.5 block text-xs text-pending-fg">{t("email.replyToHint")}</span>
+              </dd>
+            </>
+          ) : null}
         </dl>
       </header>
       <div className="px-5 py-4">
@@ -255,22 +279,35 @@ export function FilePreviewView({ preview }: { preview: FilePreview }) {
 
 export function OperationPreviewView({ preview }: { preview: OperationPreview }) {
   const { t, tn } = useT();
+  const permanent = preview.destructive_permanent;
   return (
     <div
       className={cn(
         "overflow-hidden rounded-xl border bg-surface shadow-xs",
-        preview.destructive ? "border-danger/40" : "border-border",
+        permanent ? "border-2 border-danger" : preview.destructive ? "border-danger/40" : "border-border",
       )}
     >
-      <header className={cn("flex items-center gap-2.5 border-b px-5 py-3", preview.destructive ? "border-danger/30 bg-danger-soft" : "border-border bg-surface-2")}>
-        {preview.destructive ? <AlertTriangle className="size-4 shrink-0 text-danger-fg" /> : null}
-        <h3 className={cn("font-display text-md font-bold", preview.destructive ? "text-danger-fg" : "text-fg")}>{preview.title}</h3>
-        {preview.destructive ? (
+      <header
+        className={cn(
+          "flex items-center gap-2.5 border-b px-5 py-3",
+          permanent ? "border-danger bg-danger text-white" : preview.destructive ? "border-danger/30 bg-danger-soft" : "border-border bg-surface-2",
+        )}
+      >
+        {permanent ? (
+          <AlertOctagon className="size-[18px] shrink-0" />
+        ) : preview.destructive ? (
+          <AlertTriangle className="size-4 shrink-0 text-danger-fg" />
+        ) : null}
+        <h3 className={cn("font-display text-md font-bold", permanent ? "text-white" : preview.destructive ? "text-danger-fg" : "text-fg")}>{preview.title}</h3>
+        {permanent ? (
+          <span className="ml-auto shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-xs font-semibold tracking-wide uppercase">{t("operation.permanent")}</span>
+        ) : preview.destructive ? (
           <Badge tone="danger" size="sm" className="ml-auto">
             {t("operation.destructive")}
           </Badge>
         ) : null}
       </header>
+      {permanent ? <p className="border-b border-danger/30 bg-danger-soft px-5 py-2.5 text-sm font-medium text-danger-fg">{t("operation.permanentHint")}</p> : null}
       {preview.fields.length > 0 ? (
         <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-2 px-5 py-4 text-base">
           {preview.fields.map((f, i) => (

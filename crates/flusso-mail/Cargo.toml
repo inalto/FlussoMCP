@@ -12,7 +12,7 @@ async-imap = { version = "0.12.0", default-features = false, features = ["runtim
 flusso-core.workspace = true
 futures = "0.3.34"
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
-mail-parser = "0.11.9"
+mail-parser = { version = "0.11.9", features = ["full_encoding"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

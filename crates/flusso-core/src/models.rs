@@ -634,6 +634,14 @@ pub struct RuleFromAction {
     pub note: Option<String>,
 }
 
+/// Outcome of "approve and always allow": the new rule and the action as it ended up (it may
+/// have failed while running; the rule is kept because the action was approved).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleFromActionResult {
+    pub rule: AutoRule,
+    pub action: Action,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Actions (approval queue)
 // ---------------------------------------------------------------------------------------------
@@ -752,9 +760,13 @@ pub struct EmailPreview {
     pub cc: Vec<MailAddress>,
     #[serde(default)]
     pub bcc: Vec<MailAddress>,
+    /// `Reply-To` addresses set on the message (replies would go there, not to `from`).
+    #[serde(default)]
+    pub reply_to: Vec<MailAddress>,
     pub subject: String,
     pub body_text: String,
-    /// Sanitized HTML, if any.
+    /// HTML body, if any: exactly the HTML that is sent (already sanitized, no remote
+    /// resources).
     #[serde(default)]
     pub body_html: Option<String>,
     #[serde(default)]
@@ -787,6 +799,13 @@ pub struct FilePreview {
     /// The diff was cut to keep the preview small.
     #[serde(default)]
     pub truncated: bool,
+    /// Modification time of the existing file when the preview was made (overwrite only).
+    /// Execution refuses to run if the file changed since (the approved diff would be stale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_modified: Option<Timestamp>,
+    /// SHA-256 (hex) of the existing content when the preview was made, if it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -809,6 +828,10 @@ pub struct OperationPreview {
     /// Delete-like operations get a warning style.
     #[serde(default)]
     pub destructive: bool,
+    /// The operation cannot be undone (e.g. deleting emails that are already in the Trash):
+    /// the UI styles it as strongly destructive and asks for an explicit confirmation.
+    #[serde(default)]
+    pub destructive_permanent: bool,
 }
 
 /// What the user sees in the queue detail. JSON: `{"type":"email", ...fields}`.
@@ -1144,7 +1167,7 @@ pub struct ServerSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalSettings {
-    /// How long a tool call waits for the user's decision (0..=120).
+    /// How long a tool call waits for the user's decision (0..=45, see `store::MAX_WAIT_SECONDS`).
     pub wait_seconds: u32,
     /// Pending actions expire after this many hours.
     pub expire_hours: u32,
@@ -1369,6 +1392,7 @@ mod tests {
             fields: vec![],
             items: vec![],
             destructive: false,
+            destructive_permanent: false,
         });
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["type"], "operation");

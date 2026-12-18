@@ -495,6 +495,7 @@ export function emailPreview(p: Partial<EmailPreview> & Pick<EmailPreview, "to" 
     from: { name: "Mario Rossi", email: "mario.rossi@studiorossi.it" },
     cc: [],
     bcc: [],
+    reply_to: [],
     body_html: null,
     attachments: [],
     original_subject: null,
@@ -562,6 +563,14 @@ Cordiali saluti,
 Mario Rossi
 Studio Rossi Architetti`;
 
+/** As the engine sends it: sanitized, no remote resources (src attributes are stripped). */
+const PREVENTIVO_HTML = `<p>Gentile Ing. Ferrero,</p>
+<p>come anticipato al telefono, Le invio in allegato il <strong>preventivo</strong> per la ristrutturazione dell'ufficio di Corso Vittorio Emanuele 88.</p>
+<p>Riepilogo delle voci principali:</p>
+<ul><li>rilievo e progetto esecutivo</li><li>direzione lavori (12 settimane)</li><li>pratiche edilizie (CILA) e aggiornamento catastale</li></ul>
+<p>Il documento riprende le quantità concordate nel sopralluogo del 9 dicembre. Restiamo a disposizione per una call la prossima settimana per rivedere insieme le opzioni sugli infissi.</p>
+<p>Cordiali saluti,<br>Mario Rossi<br><a href="https://www.studiorossi.it" rel="noopener noreferrer">Studio Rossi Architetti</a></p>`;
+
 const REPLY_BODY = `Ciao Laura,
 
 nessun problema: venerdì 19 alle 10:00 va benissimo, ci vediamo in studio.
@@ -622,6 +631,7 @@ export function seedActions(): Action[] {
         account: "Studio",
         to: ["giorgio.ferrero@ferrero-ingegneria.it"],
         cc: ["laura.conti@studiorossi.it"],
+        reply_to: ["segreteria@studiorossi.it"],
         subject: "Preventivo ristrutturazione ufficio — Corso Vittorio Emanuele 88",
         body: PREVENTIVO_BODY,
         attachments: ["Contratti/Preventivi/2026-112 Ferrero.pdf"],
@@ -630,8 +640,10 @@ export function seedActions(): Action[] {
       preview: emailPreview({
         to: [{ name: "Giorgio Ferrero", email: "giorgio.ferrero@ferrero-ingegneria.it" }],
         cc: [{ name: "Laura Conti", email: "laura.conti@studiorossi.it" }],
+        reply_to: [{ name: "Segreteria Studio Rossi", email: "segreteria@studiorossi.it" }],
         subject: "Preventivo ristrutturazione ufficio — Corso Vittorio Emanuele 88",
         body_text: PREVENTIVO_BODY,
+        body_html: PREVENTIVO_HTML,
         attachments: [{ filename: "2026-112 Ferrero.pdf", content_type: "application/pdf", size: 284_311 }],
       }),
       resource_kind: "mail_account",
@@ -726,7 +738,7 @@ export function seedActions(): Action[] {
           "Trenitalia: offerte per le feste",
           "Internazionale — Il meglio della settimana",
         ],
-        destructive: false,
+        destructive: false, destructive_permanent: false,
       },
       resource_kind: "mail_account",
       resource_id: ACC_PERSONAL,
@@ -749,11 +761,36 @@ export function seedActions(): Action[] {
           { label: "Contenuto", value: "18 file, 6,2 MB", mono: false },
         ],
         items: ["divano-tessuto-01.jpg", "divano-tessuto-02.jpg", "tavolo-rovere.jpg", "…e altri 15 file"],
-        destructive: true,
+        destructive: true, destructive_permanent: false,
       },
       resource_kind: "folder",
       resource_id: FOLDER_SITE,
       resource_label: "Sito Bianchi",
+      status: "pending",
+    },
+    {
+      ago: 2 * MIN,
+      key: KEY_CLAUDE,
+      keyName: "Claude Desktop",
+      tool: "mail_delete",
+      args: { account: "Personale", folder: "Cestino", uids: [812, 815, 816] },
+      summary: "Elimina DEFINITIVAMENTE 3 email da Cestino (Personale) — non recuperabili",
+      preview: {
+        type: "operation",
+        title: "Elimina email DEFINITIVAMENTE (non recuperabili)",
+        fields: [
+          { label: "Account", value: "Personale", mono: false },
+          { label: "Cartella", value: "Cestino", mono: true },
+          { label: "Messaggi", value: "3", mono: false },
+          { label: "Effetto", value: "eliminazione definitiva: le email sono già nel cestino e non si potranno recuperare", mono: false },
+        ],
+        items: ["Offerta Black Friday — ultimi giorni", "Conferma iscrizione webinar", "Fw: foto cantiere via Nizza"],
+        destructive: true,
+        destructive_permanent: true,
+      },
+      resource_kind: "mail_account",
+      resource_id: ACC_PERSONAL,
+      resource_label: "Personale",
       status: "pending",
     },
     {
@@ -771,7 +808,7 @@ export function seedActions(): Action[] {
           { label: "Percorso", value: "2026/Ferrero — Ufficio/Rilievi", mono: true },
         ],
         items: [],
-        destructive: false,
+        destructive: false, destructive_permanent: false,
       },
       resource_kind: "folder",
       resource_id: FOLDER_NEXTCLOUD,
@@ -817,7 +854,7 @@ export function seedActions(): Action[] {
       tool: "files_move",
       args: { folder: "Sito Bianchi", from: "src/pages/chi-siamo.astro", to: "src/pages/azienda.astro" },
       summary: "Rinomina src/pages/chi-siamo.astro in src/pages/azienda.astro",
-      preview: { type: "operation", title: "Sposta o rinomina", fields: [{ label: "Cartella", value: "Sito Bianchi", mono: false }, { label: "Da", value: "src/pages/chi-siamo.astro", mono: true }, { label: "A", value: "src/pages/azienda.astro", mono: true }], items: [], destructive: false },
+      preview: { type: "operation", title: "Sposta o rinomina", fields: [{ label: "Cartella", value: "Sito Bianchi", mono: false }, { label: "Da", value: "src/pages/chi-siamo.astro", mono: true }, { label: "A", value: "src/pages/azienda.astro", mono: true }], items: [], destructive: false, destructive_permanent: false },
       resource_kind: "folder",
       resource_id: FOLDER_SITE,
       resource_label: "Sito Bianchi",
@@ -830,8 +867,8 @@ export function seedActions(): Action[] {
       keyName: "Claude Desktop",
       tool: "mail_delete",
       args: { account: "Studio", folder: "INBOX", uids: [47001, 47002, 47005, 47010] },
-      summary: "Sposta nel cestino 4 messaggi (Studio)",
-      preview: { type: "operation", title: "Sposta nel cestino", fields: [{ label: "Account", value: "Studio", mono: false }, { label: "Cartella", value: "INBOX", mono: true }], items: ["Fattura Enel dicembre", "Promemoria assicurazione", "Webinar BIM gratuito", "Re: Re: Re: preventivo"], destructive: true },
+      summary: "Elimina 4 email da INBOX (Studio) — nel cestino",
+      preview: { type: "operation", title: "Elimina email (spostate nel cestino)", fields: [{ label: "Account", value: "Studio", mono: false }, { label: "Cartella", value: "INBOX", mono: true }, { label: "Messaggi", value: "4", mono: false }, { label: "Effetto", value: "spostate nel cestino (Cestino)", mono: false }], items: ["Fattura Enel dicembre", "Promemoria assicurazione", "Webinar BIM gratuito", "Re: Re: Re: preventivo"], destructive: true, destructive_permanent: false },
       resource_kind: "mail_account",
       resource_id: ACC_WORK,
       resource_label: "Studio",
@@ -859,7 +896,7 @@ export function seedActions(): Action[] {
       tool: "files_mkdir",
       args: { folder: "Sito Bianchi", path: "src/components/catalogo" },
       summary: "Crea la cartella src/components/catalogo (Sito Bianchi)",
-      preview: { type: "operation", title: "Crea cartella", fields: [{ label: "Cartella", value: "Sito Bianchi", mono: false }, { label: "Percorso", value: "src/components/catalogo", mono: true }], items: [], destructive: false },
+      preview: { type: "operation", title: "Crea cartella", fields: [{ label: "Cartella", value: "Sito Bianchi", mono: false }, { label: "Percorso", value: "src/components/catalogo", mono: true }], items: [], destructive: false, destructive_permanent: false },
       resource_kind: "folder",
       resource_id: FOLDER_SITE,
       resource_label: "Sito Bianchi",
@@ -889,7 +926,7 @@ export function seedActions(): Action[] {
       tool: "mail_set_flags",
       args: { account: "Studio", folder: "INBOX", uids: [45880], flagged: true },
       summary: "Segna come importante 1 messaggio (Studio)",
-      preview: { type: "operation", title: "Cambia flag", fields: [{ label: "Account", value: "Studio", mono: false }, { label: "Importante", value: "sì", mono: false }], items: ["Scadenza bando rigenerazione urbana"], destructive: false },
+      preview: { type: "operation", title: "Cambia flag", fields: [{ label: "Account", value: "Studio", mono: false }, { label: "Importante", value: "sì", mono: false }], items: ["Scadenza bando rigenerazione urbana"], destructive: false, destructive_permanent: false },
       resource_kind: "mail_account",
       resource_id: ACC_WORK,
       resource_label: "Studio",
@@ -935,7 +972,7 @@ export const INCOMING: Omit<ActionSeed, "ago" | "status">[] = [
     tool: "mail_set_flags",
     args: { account: "Personale", folder: "INBOX", uids: [9940, 9941], seen: true },
     summary: "Segna come letti 2 messaggi (Personale)",
-    preview: { type: "operation", title: "Cambia flag", fields: [{ label: "Account", value: "Personale", mono: false }, { label: "Letto", value: "sì", mono: false }], items: ["Amazon: il tuo ordine è stato spedito", "Promemoria: revisione auto"], destructive: false },
+    preview: { type: "operation", title: "Cambia flag", fields: [{ label: "Account", value: "Personale", mono: false }, { label: "Letto", value: "sì", mono: false }], items: ["Amazon: il tuo ordine è stato spedito", "Promemoria: revisione auto"], destructive: false, destructive_permanent: false },
     resource_kind: "mail_account",
     resource_id: ACC_PERSONAL,
     resource_label: "Personale",
@@ -957,7 +994,7 @@ export const INCOMING: Omit<ActionSeed, "ago" | "status">[] = [
     tool: "files_move",
     args: { folder: "Nextcloud Studio", from: "Scansioni/scan_0042.pdf", to: "2026/Ferrero — Ufficio/Rilievi/planimetria-originale.pdf" },
     summary: "Sposta scan_0042.pdf in 2026/Ferrero — Ufficio/Rilievi",
-    preview: { type: "operation", title: "Sposta o rinomina", fields: [{ label: "Cartella", value: "Nextcloud Studio", mono: false }, { label: "Da", value: "Scansioni/scan_0042.pdf", mono: true }, { label: "A", value: "2026/Ferrero — Ufficio/Rilievi/planimetria-originale.pdf", mono: true }], items: [], destructive: false },
+    preview: { type: "operation", title: "Sposta o rinomina", fields: [{ label: "Cartella", value: "Nextcloud Studio", mono: false }, { label: "Da", value: "Scansioni/scan_0042.pdf", mono: true }, { label: "A", value: "2026/Ferrero — Ufficio/Rilievi/planimetria-originale.pdf", mono: true }], items: [], destructive: false, destructive_permanent: false },
     resource_kind: "folder",
     resource_id: FOLDER_NEXTCLOUD,
     resource_label: "Nextcloud Studio",

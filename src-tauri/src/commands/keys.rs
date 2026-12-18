@@ -26,12 +26,13 @@ pub async fn api_key_update(state: State<'_, AppState>, id: String, input: ApiKe
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn api_key_revoke(state: State<'_, AppState>, id: String) -> CmdResult<ApiKey> {
-    Ok(state.core()?.store.revoke_api_key(&id)?)
+    // Through the engine: the key's pending actions are cancelled and the queue refreshed.
+    Ok(state.core()?.engine.revoke_api_key(&id)?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn api_key_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    Ok(state.core()?.store.delete_api_key(&id)?)
+    Ok(state.core()?.engine.delete_api_key(&id)?)
 }
 
 /// Candidate locations of the `flusso-bridge` executable for a given app executable:
@@ -57,7 +58,7 @@ fn find_bridge() -> Option<String> {
 /// Status, URLs and bridge path for the connection snippets.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn server_info(state: State<'_, AppState>) -> CmdResult<ServerInfo> {
-    let mut info = state.core()?.engine.server_info();
+    let mut info = crate::error::localize_info(state.core()?.engine.server_info());
     info.bridge_path = find_bridge();
     Ok(info)
 }
@@ -66,7 +67,7 @@ pub async fn server_info(state: State<'_, AppState>) -> CmdResult<ServerInfo> {
 /// returned as an error and is also visible in the published status.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn server_restart(state: State<'_, AppState>) -> CmdResult<ServerStatus> {
-    Ok(state.core()?.engine.restart().await?)
+    Ok(crate::error::localize_status(state.core()?.engine.restart().await?))
 }
 
 #[cfg(test)]

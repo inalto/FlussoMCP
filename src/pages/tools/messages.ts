@@ -41,7 +41,7 @@ const it = {
   "empty.body": "Prova con altre parole oppure cerca per nome di tag.",
   "empty.clear": "Cancella la ricerca",
   "rules.title": "Regole automatiche",
-  "rules.description": "Nascono da «Approva sempre azioni come questa» nella Coda. Finché sono attive, le richieste uguali partono senza chiedere.",
+  "rules.description": "Nascono da «Approva sempre azioni come questa» nella Coda. Finché sono attive, le richieste di quello strumento per la chiave e l'account o cartella indicati partono senza chiedere, qualunque sia il contenuto.",
   "rules.emptyTitle": "Nessuna regola automatica",
   "rules.emptyBody": "Quando in Coda scegli «Approva sempre azioni come questa», la regola compare qui e puoi spegnerla o eliminarla in qualsiasi momento.",
   "rules.emptyAction": "Vai alla Coda",
@@ -63,6 +63,8 @@ const it = {
   "rules.deleted": "Regola eliminata",
   "rules.failed": "Impossibile modificare la regola",
   "rules.disabledBadge": "Spenta",
+  "rules.breadth": "Non guarda il contenuto: approva qualunque richiesta {scope}.",
+  "rules.riskBadge": "Permesso ampio",
 } satisfies Record<string, string>;
 
 type K = keyof typeof it;
@@ -108,7 +110,7 @@ const en: Record<K, string> = {
   "empty.body": "Try other words or search by tag name.",
   "empty.clear": "Clear search",
   "rules.title": "Automatic rules",
-  "rules.description": "Created from “Always approve actions like this” in the Queue. While they are on, matching requests run without asking.",
+  "rules.description": "Created from “Always approve actions like this” in the Queue. While they are on, requests for that tool from the given key and account or folder run without asking, whatever their content.",
   "rules.emptyTitle": "No automatic rules",
   "rules.emptyBody": "When you choose “Always approve actions like this” in the Queue, the rule shows up here and you can turn it off or delete it any time.",
   "rules.emptyAction": "Go to the Queue",
@@ -130,6 +132,8 @@ const en: Record<K, string> = {
   "rules.deleted": "Rule deleted",
   "rules.failed": "Could not change the rule",
   "rules.disabledBadge": "Off",
+  "rules.breadth": "Does not look at the content: approves any request {scope}.",
+  "rules.riskBadge": "Broad permission",
 };
 
 export const messages = { it, en };

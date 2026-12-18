@@ -125,8 +125,25 @@ pub fn detect_special_use(name: &str, delimiter: Option<&str>, attrs: &[SpecialU
     NAME_TABLE.iter().find(|(_, names)| names.contains(&leaf.as_str())).map(|(u, _)| *u)
 }
 
-/// The folder carrying a given special use (first match; server attributes win because they are
-/// stored in `special_use`).
+/// Drops the special use of folders that got it only from their name when another folder
+/// declares the same use with a server attribute (e.g. `\Trash` on "Cestino" beats a plain
+/// folder called "Bin"). Input: `(folder, special use came from a server attribute)`.
+pub fn prefer_attribute_special_uses(found: Vec<(MailFolder, bool)>) -> Vec<MailFolder> {
+    let declared: Vec<SpecialUse> =
+        found.iter().filter(|(_, from_attr)| *from_attr).filter_map(|(f, _)| f.special_use).collect();
+    found
+        .into_iter()
+        .map(|(mut f, from_attr)| {
+            if !from_attr && f.special_use.is_some_and(|u| u != SpecialUse::Inbox && declared.contains(&u)) {
+                f.special_use = None;
+            }
+            f
+        })
+        .collect()
+}
+
+/// The folder carrying a given special use (first match; see [`prefer_attribute_special_uses`]
+/// for why server attributes win).
 pub fn find_special(folders: &[MailFolder], usage: SpecialUse) -> Option<&MailFolder> {
     folders.iter().find(|f| f.special_use == Some(usage))
 }
@@ -206,6 +223,20 @@ mod tests {
     fn ignores_nested_lookalikes() {
         assert_eq!(detect_special_use("Clients/Acme/Sent", Some("/"), &[]), None);
         assert_eq!(detect_special_use("Projects", Some("/"), &[]), None);
+    }
+
+    #[test]
+    fn server_attributes_beat_name_lookalikes() {
+        let found = vec![
+            (folder("Bin", Some(SpecialUse::Trash)), false),
+            (folder("Cestino", Some(SpecialUse::Trash)), true),
+            (folder("Drafts", Some(SpecialUse::Drafts)), false),
+        ];
+        let out = prefer_attribute_special_uses(found);
+        assert_eq!(find_special(&out, SpecialUse::Trash).unwrap().name, "Cestino");
+        assert_eq!(out[0].special_use, None, "the look-alike loses its special use");
+        // no attribute for Drafts: the name-based guess stays
+        assert_eq!(find_special(&out, SpecialUse::Drafts).unwrap().name, "Drafts");
     }
 
     #[test]

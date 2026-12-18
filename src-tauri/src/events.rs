@@ -3,6 +3,8 @@
 //! front.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use flusso_core::AppEvent;
 use flusso_core::models::{ActionFilter, ActionStatus, Language};
@@ -13,9 +15,14 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::state::Core;
 use crate::tray::Tray;
 
+/// New pending actions arriving within this window share one notification (a batch of tool
+/// calls must not produce one toast per action).
+const NOTIFY_COALESCE: Duration = Duration::from_millis(1500);
+
 /// Spawns the forwarding task (runs for the whole life of the app).
 pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
     let mut rx = core.engine.events().subscribe();
+    let notify_scheduled = Arc::new(AtomicBool::new(false));
     tauri::async_runtime::spawn(async move {
         let mut last_pending = core.store.action_counts().map(|c| c.pending).unwrap_or(0);
         loop {
@@ -30,6 +37,11 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
                 }
                 Err(RecvError::Closed) => break,
             };
+            // Data fields shown as they are by the UI get the same Italian texts as command errors.
+            let event = match event {
+                AppEvent::ServerStatus(s) => AppEvent::ServerStatus(crate::error::localize_status(s)),
+                other => other,
+            };
             if let Err(e) = app.emit(event.name(), event.payload()) {
                 tracing::debug!(error = %e, event = event.name(), "cannot emit event to the webview");
             }
@@ -39,8 +51,16 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
                     if let Some(t) = &tray {
                         t.set_pending(counts.pending);
                     }
-                    if counts.pending > last_pending {
-                        notify_new_pending(&app, &core, counts.pending);
+                    if counts.pending > last_pending && !notify_scheduled.swap(true, Ordering::SeqCst) {
+                        let (app, core, flag) = (app.clone(), core.clone(), notify_scheduled.clone());
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(NOTIFY_COALESCE).await;
+                            flag.store(false, Ordering::SeqCst);
+                            let pending = core.store.action_counts().map(|c| c.pending).unwrap_or(0);
+                            if pending > 0 {
+                                notify_new_pending(&app, &core, pending);
+                            }
+                        });
                     }
                     last_pending = counts.pending;
                 }
@@ -91,6 +111,34 @@ fn notify_new_pending(app: &AppHandle, core: &Core, pending: u64) {
         },
         None if it => "Apri FlussoMCP per decidere.".to_owned(),
         None => "Open FlussoMCP to decide.".to_owned(),
+    };
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        tracing::debug!(error = %e, "cannot show the notification");
+    }
+}
+
+/// Linux: a hidden window may have no tray icon to bring it back (GNOME without the
+/// AppIndicator extension shows none, and building the icon still succeeds). Says once per run
+/// that the app keeps running and how to reopen it.
+#[cfg(target_os = "linux")]
+pub fn notify_hidden_to_tray(app: &AppHandle, core: &Core) {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let it = core.store.get_settings().map(|s| s.ui.language == Language::It).unwrap_or(true);
+    let (title, body) = if it {
+        (
+            "FlussoMCP continua a funzionare",
+            "La finestra è nascosta e il server MCP resta attivo. Riaprila dall'icona nella barra \
+             di sistema o avviando di nuovo FlussoMCP dal menu delle applicazioni.",
+        )
+    } else {
+        (
+            "FlussoMCP keeps running",
+            "The window is hidden and the MCP server stays on. Reopen it from the tray icon or by \
+             launching FlussoMCP again from the applications menu.",
+        )
     };
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::debug!(error = %e, "cannot show the notification");

@@ -22,6 +22,7 @@ import { useNow } from "@/lib/hooks";
 import { formatDateTime, formatRelative, prettyJson } from "@/lib/format";
 import { copyText } from "@/lib/clipboard";
 import { navigate } from "@/lib/router";
+import { isPermanentDelete } from "@/lib/rules";
 import type { Action, Guideline, JsonValue, Tag, ToolInfo } from "@/lib/api/types";
 import {
   Badge,
@@ -61,6 +62,7 @@ export function ActionDetail({ action, tools, guidelines, tags, onApprove, onRej
   const tool = tools?.find((x) => x.name === action.tool);
   const pending = action.status === "pending";
   const inFlight = action.status === "approved" || action.status === "executing";
+  const permanent = isPermanentDelete(action);
 
   const applied = useMemo(() => {
     if (!guidelines) return [];
@@ -99,9 +101,15 @@ export function ActionDetail({ action, tools, guidelines, tags, onApprove, onRej
 
         {pending ? (
           <div className="mt-4 flex items-center gap-2">
-            <Button variant="primary" icon={<Check />} shortcut="A" onClick={onApprove} disabled={busy}>
-              {t("queue.approve")}
-            </Button>
+            {permanent ? (
+              <Button variant="danger" icon={<AlertOctagon />} shortcut="A" onClick={onApprove} disabled={busy}>
+                {t("operation.permanentApprove")}
+              </Button>
+            ) : (
+              <Button variant="primary" icon={<Check />} shortcut="A" onClick={onApprove} disabled={busy}>
+                {t("queue.approve")}
+              </Button>
+            )}
             <Button variant="secondary" icon={<PencilLine />} shortcut="E" onClick={onEdit}>
               <span className="hidden @lg:inline">{t("queue.editApprove")}</span>
               <span className="@lg:hidden">{t("queue.edit")}</span>

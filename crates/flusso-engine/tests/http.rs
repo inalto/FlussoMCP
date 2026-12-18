@@ -22,6 +22,9 @@ async fn server() -> Server {
     assert_eq!(status.state, ServerState::Running);
     assert_ne!(status.port, 0, "reports the actual port");
     let base = format!("http://127.0.0.1:{}", status.port);
+    // reqwest is compiled without a bundled crypto provider (see flusso-files); without this
+    // `cargo test -p flusso-engine` alone panics building the client.
+    flusso_files::install_crypto_provider();
     Server { h, base, client: reqwest::Client::new() }
 }
 

@@ -20,6 +20,7 @@ thiserror.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
 similar = "3.3.0"
 ammonia = "4.2.6"
+sha2.workspace = true
 
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }

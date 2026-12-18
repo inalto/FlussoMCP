@@ -203,24 +203,59 @@ pub fn visible_tag_ids(store: &Store, ctx: &CallContext, tools: &[ToolView]) -> 
     Ok(set.into_iter().collect())
 }
 
-/// Finds a mail account by id, name or address and enforces enabled + key scope.
+/// Picks the item named `needle` among the ones in the key's scope: by id first, then by the
+/// given names (case-insensitive). Items outside the scope are never considered, so a name
+/// that an out-of-scope item shares cannot shadow the in-scope one. Several matches by name
+/// is an error that lists their ids (never a silent first match).
+fn pick_by_name<'a, T>(
+    items: &'a [T],
+    needle: &str,
+    id: impl Fn(&T) -> &str,
+    names: &[&dyn Fn(&T) -> &str],
+    what: &str,
+) -> std::result::Result<Option<&'a T>, ToolError> {
+    if let Some(found) = items.iter().find(|i| id(i) == needle) {
+        return Ok(Some(found));
+    }
+    for name in names {
+        let matches: Vec<&T> = items.iter().filter(|i| name(i).eq_ignore_ascii_case(needle)).collect();
+        match matches.len() {
+            0 => continue,
+            1 => return Ok(Some(matches[0])),
+            _ => {
+                let ids: Vec<&str> = matches.iter().map(|i| id(i)).collect();
+                return Err(ToolError::invalid(format!(
+                    "'{needle}' matches more than one {what}: use its id instead (one of: {})",
+                    ids.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Finds a mail account by id, name or address among those in the key's scope and enforces
+/// enabled.
 pub fn resolve_account(store: &Store, key: &ApiKey, input: &str) -> std::result::Result<MailAccount, ToolError> {
     let needle = input.trim();
-    let accounts = store.list_mail_accounts()?;
-    let found = accounts
-        .iter()
-        .find(|a| a.id == needle)
-        .or_else(|| accounts.iter().find(|a| a.name.eq_ignore_ascii_case(needle)))
-        .or_else(|| accounts.iter().find(|a| a.email.eq_ignore_ascii_case(needle)));
+    let accounts: Vec<MailAccount> = store
+        .list_mail_accounts()?
+        .into_iter()
+        .filter(|a| key.scopes.mail_accounts.matches(&a.id, &a.tag_ids))
+        .collect();
     let not_found = || {
         ToolError::not_found(format!(
             "mail account '{needle}' not found or not accessible with this API key (see mail_list_accounts)"
         ))
     };
-    let account = found.ok_or_else(not_found)?;
-    if !key.scopes.mail_accounts.matches(&account.id, &account.tag_ids) {
-        return Err(not_found());
-    }
+    let account = pick_by_name(
+        &accounts,
+        needle,
+        |a: &MailAccount| a.id.as_str(),
+        &[&|a: &MailAccount| a.name.as_str(), &|a: &MailAccount| a.email.as_str()],
+        "mail account",
+    )?
+    .ok_or_else(not_found)?;
     if !account.enabled {
         return Err(ToolError::denied(format!("the mail account '{}' is disabled by the user", account.name)));
     }
@@ -240,10 +275,11 @@ pub fn resolve_folder(
             "folder '{needle}' not found or not accessible with this API key (see files_list_roots)"
         ))
     };
-    let folder = store.find_folder(needle)?.ok_or_else(not_found)?;
-    if !key.scopes.folders.matches(&folder.id, &folder.tag_ids) {
-        return Err(not_found());
-    }
+    let folders: Vec<Folder> =
+        store.list_folders()?.into_iter().filter(|f| key.scopes.folders.matches(&f.id, &f.tag_ids)).collect();
+    let folder =
+        pick_by_name(&folders, needle, |f: &Folder| f.id.as_str(), &[&|f: &Folder| f.name.as_str()], "folder")?
+            .ok_or_else(not_found)?;
     if !folder.enabled {
         return Err(ToolError::denied(format!("the folder '{}' is disabled by the user", folder.name)));
     }
@@ -253,5 +289,32 @@ pub fn resolve_folder(
             folder.name
         ))));
     }
-    Ok(folder)
+    Ok(folder.clone())
+}
+
+/// Re-checks, right before an approved action runs, that the key that asked for it may still
+/// do so: it exists, is not revoked or expired, may still execute this tool, and the tool is
+/// still enabled and not blocked. An approval does not outlive the key's permissions.
+pub fn key_may_still_execute(store: &Store, key_id: &str, tool: &str) -> std::result::Result<ApiKey, ToolError> {
+    let key = store
+        .get_api_key(key_id)
+        .map_err(|_| ToolError::denied("the API key that asked for this action has been deleted"))?;
+    if key.revoked_at.is_some() {
+        return Err(ToolError::denied(format!("the API key '{}' has been revoked", key.name)));
+    }
+    if key.expires_at.is_some_and(|t| t <= now()) {
+        return Err(ToolError::denied(format!("the API key '{}' has expired", key.name)));
+    }
+    let view = load_tool_views(store)?
+        .into_iter()
+        .find(|v| v.def.name == tool)
+        .ok_or_else(|| ToolError::invalid(format!("unknown tool {tool}")))?;
+    let ctx = CallContext::new(key);
+    match availability(&view, &ctx) {
+        Availability::Available => Ok(ctx.key),
+        Availability::Hidden => {
+            Err(ToolError::denied(format!("the API key '{}' may no longer use the tool {tool}", ctx.key.name)))
+        }
+        other => Err(ToolError::denied(other.denial_message(tool).unwrap_or_default())),
+    }
 }

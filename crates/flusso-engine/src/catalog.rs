@@ -257,7 +257,9 @@ fn build() -> Vec<ToolDef> {
             default_tag_ids: email,
             description: "Searches messages in one folder of a mail account (newest first) and returns summaries: \
                 uid, subject, sender, recipients, date, read/flagged state and a short snippet. All criteria are \
-                combined with AND. Use mail_read with the uid to get the full message."
+                combined with AND. truncated = true means more messages match than limit: narrow the search (for \
+                example with before = the date of the oldest result). Use mail_read with the uid to get the full \
+                message."
                 .into(),
             input_schema: object(
                 vec![
@@ -469,10 +471,16 @@ fn build() -> Vec<ToolDef> {
             kind: ToolKind::Read,
             default_tag_ids: file,
             description: "Lists the direct children of a directory inside a folder (directories first), with size \
-                and modification time."
+                and modification time. Large directories are paged: total is the number of children, truncated = \
+                true means there are more; call again with offset = next_offset."
                 .into(),
             input_schema: object(
-                vec![("folder", folder_prop()), ("path", path_prop("Directory to list; empty for the root."))],
+                vec![
+                    ("folder", folder_prop()),
+                    ("path", path_prop("Directory to list; empty for the root.")),
+                    ("limit", integer("Maximum number of entries to return.", 1, 1000, Some(200))),
+                    ("offset", integer("Skip this many entries (for the next page).", 0, u64::from(u32::MAX), Some(0))),
+                ],
                 &["folder"],
             ),
             annotations: READ,
@@ -483,13 +491,25 @@ fn build() -> Vec<ToolDef> {
             kind: ToolKind::Read,
             default_tag_ids: file,
             description: "Reads a file. Text is returned as UTF-8; binary files are refused unless allow_base64 is \
-                true, in which case the content is base64. Large files are truncated at max_bytes (truncated = true)."
+                true, in which case the content is base64. Large files are read in parts of max_bytes: when \
+                truncated = true, call again with offset = next_offset to get the next part. Google Docs files are \
+                exported as text; a Google Sheet is exported as CSV of its first sheet only (mime says \
+                x-export=first-sheet-only)."
                 .into(),
             input_schema: object(
                 vec![
                     ("folder", folder_prop()),
                     ("path", path_prop("File to read.")),
-                    ("max_bytes", integer("Read at most this many bytes.", 1, 5 * 1024 * 1024, Some(256 * 1024))),
+                    ("max_bytes", integer("Read at most this many bytes.", 1, 5 * 1024 * 1024, Some(64 * 1024))),
+                    (
+                        "offset",
+                        integer(
+                            "Start reading at this byte (next_offset of the previous part).",
+                            0,
+                            64 * 1024 * 1024,
+                            Some(0),
+                        ),
+                    ),
                     ("allow_base64", boolean("Return binary content as base64.", false)),
                 ],
                 &["folder", "path"],
@@ -503,7 +523,7 @@ fn build() -> Vec<ToolDef> {
             default_tag_ids: file,
             description: "Finds files and directories whose name contains the query (case-insensitive), searching \
                 recursively from path. With content = true, local folders also search inside text files and return \
-                the first matching line."
+                the first matching line. truncated = true means there are more results than max_results."
                 .into(),
             input_schema: object(
                 vec![

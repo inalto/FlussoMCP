@@ -1,8 +1,8 @@
 //! Queue (Coda): list, decide, edit, bulk, rules, auto-approve and pause.
 
 use flusso_core::models::{
-    Action, ActionCounts, ActionDraftPreview, ActionFilter, AutoApproveDuration, AutoRule, BulkFailure, BulkResult,
-    Page, RuleFromAction, ServerStatus, Settings,
+    Action, ActionCounts, ActionDraftPreview, ActionFilter, AutoApproveDuration, BulkFailure, BulkResult, Page,
+    RuleFromAction, RuleFromActionResult, ServerStatus, Settings,
 };
 use serde_json::Value;
 use tauri::State;
@@ -107,7 +107,11 @@ fn dedup(ids: Vec<String>) -> Vec<String> {
 
 /// "Approva sempre azioni come questa": creates the rule and approves this action too.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn action_create_rule(state: State<'_, AppState>, id: String, how: RuleFromAction) -> CmdResult<AutoRule> {
+pub async fn action_create_rule(
+    state: State<'_, AppState>,
+    id: String,
+    how: RuleFromAction,
+) -> CmdResult<RuleFromActionResult> {
     Ok(state.core()?.engine.create_rule_from_action(&id, &how).await?)
 }
 
@@ -118,7 +122,7 @@ pub async fn auto_approve_set(state: State<'_, AppState>, duration: AutoApproveD
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn server_set_paused(state: State<'_, AppState>, paused: bool) -> CmdResult<ServerStatus> {
-    Ok(state.core()?.engine.set_paused(paused)?)
+    Ok(crate::error::localize_status(state.core()?.engine.set_paused(paused)?))
 }
 
 #[cfg(test)]

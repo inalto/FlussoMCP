@@ -32,7 +32,7 @@ export function ApprovalSection() {
         hint={lt("waitHint")}
         value={settings?.approval.wait_seconds}
         min={0}
-        max={120}
+        max={45}
         unit={lt("waitUnit")}
         onCommit={(v) => save({ approval_wait_seconds: v })}
       />

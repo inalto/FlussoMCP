@@ -24,9 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use flusso_core::backend::{
-    AttachmentInfo, BackendError, BackendResult, ConnectionReport, DeleteReceipt, DraftReceipt, FlagChange,
-    MailBackend, MailFolder, MailMessage, MailQuery, MailSummary, MoveReceipt, OutgoingAttachment, OutgoingMail,
-    ReadMailOptions, ReplyMode, ReplyRequest, SendReceipt, SpecialUse,
+    AttachmentInfo, BackendError, BackendResult, ConnectionReport, DeleteReceipt, DeleteTarget, DraftReceipt,
+    FlagChange, MailBackend, MailFolder, MailMessage, MailQuery, MailSummary, MoveReceipt, OutgoingAttachment,
+    OutgoingMail, ReadMailOptions, ReplyMode, ReplyRequest, SendReceipt, SpecialUse,
 };
 use flusso_core::models::MailAccount;
 use lettre::AsyncTransport;
@@ -161,19 +161,19 @@ impl MailBackend for ImapSmtpBackend {
                     }
                 }
                 let mut line = format!(
-                    "IMAP ok ({}): {} messages in INBOX",
+                    "IMAP ok ({}): {} messaggi in INBOX",
                     conn::security_label(account.imap_security),
                     mailbox.exists
                 );
                 if !extras.is_empty() {
-                    line.push_str(&format!("; extensions: {}", extras.join(", ")));
+                    line.push_str(&format!("; estensioni: {}", extras.join(", ")));
                 }
                 Ok(line)
             })
         };
         let smtp = async {
             if !account.can_send {
-                return Ok("SMTP skipped: sending is disabled for this account".to_string());
+                return Ok("SMTP non provato: l'invio è disattivato per questo account".to_string());
             }
             let transport = smtp::transport(account, secret)?;
             match tokio::time::timeout(OP_TIMEOUT, transport.test_connection()).await {
@@ -188,7 +188,8 @@ impl MailBackend for ImapSmtpBackend {
         let (imap_res, smtp_res) = tokio::join!(imap, smtp);
         match (imap_res, smtp_res) {
             (Ok(i), Ok(m)) => Ok(ConnectionReport {
-                message: "Connection test passed (IMAP and SMTP)".into(),
+                // Shown as is in the UI (like the WebDAV / Drive reports): Italian.
+                message: "Connessione riuscita (IMAP e SMTP)".into(),
                 latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 details: vec![i, m],
             }),
@@ -275,13 +276,7 @@ impl MailBackend for ImapSmtpBackend {
             } else {
                 Vec::new()
             };
-            let mail = compose::compose_reply(
-                &original,
-                request,
-                &compose::own_address(account),
-                account.signature.as_deref(),
-                attachments,
-            )?;
+            let mail = compose::compose_reply(&original, request, &compose::own_address(account), attachments)?;
             compose::validate_outgoing(&mail, account)?;
             Ok(mail)
         })
@@ -292,12 +287,12 @@ impl MailBackend for ImapSmtpBackend {
             return Err(BackendError::ReadOnly(format!("sending is disabled for the account '{}'", account.name)));
         }
         compose::validate_outgoing(mail, account)?;
-        let mut mail = mail.clone();
-        compose::apply_signature(&mut mail, account.signature.as_deref());
+        // The message is sent exactly as given (and as approved): the engine already added the
+        // signature when it was asked for.
         let message_id = compose::new_message_id(&account.email);
         let date = SystemTime::now();
         let message =
-            compose::build_message(&mail, &BuildOptions { message_id: message_id.clone(), date, keep_bcc: false })?;
+            compose::build_message(mail, &BuildOptions { message_id: message_id.clone(), date, keep_bcc: false })?;
         let wire = message.formatted();
         let transport = smtp::transport(account, secret)?;
         match tokio::time::timeout(SEND_TIMEOUT, transport.send(message)).await {
@@ -307,10 +302,10 @@ impl MailBackend for ImapSmtpBackend {
                     account.smtp_host.trim()
                 )));
             }
-            Ok(Err(e)) => return Err(error::map_smtp(&e)),
+            Ok(Err(e)) => return Err(error::map_smtp_send(&e)),
             Ok(Ok(_)) => {}
         }
-        let accepted = compose::envelope_recipients(&mail);
+        let accepted = compose::envelope_recipients(mail);
 
         // The message is gone: copying it to Sent is best effort and must never fail the call.
         let saved_to = if smtp::server_saves_sent_copy(account) || secret.is_empty() {
@@ -319,7 +314,7 @@ impl MailBackend for ImapSmtpBackend {
             let copy = if mail.bcc.is_empty() {
                 Some(wire)
             } else {
-                compose::build_message(&mail, &BuildOptions { message_id: message_id.clone(), date, keep_bcc: true })
+                compose::build_message(mail, &BuildOptions { message_id: message_id.clone(), date, keep_bcc: true })
                     .ok()
                     .map(|m| m.formatted())
             };
@@ -344,11 +339,9 @@ impl MailBackend for ImapSmtpBackend {
         mail: &OutgoingMail,
     ) -> BackendResult<DraftReceipt> {
         compose::validate_draft(mail, account)?;
-        let mut mail = mail.clone();
-        compose::apply_signature(&mut mail, account.signature.as_deref());
         let message_id = compose::new_message_id(&account.email);
         let message = compose::build_message(
-            &mail,
+            mail,
             &BuildOptions { message_id: message_id.clone(), date: SystemTime::now(), keep_bcc: true },
         )?;
         let bytes = message.formatted();
@@ -380,7 +373,8 @@ impl MailBackend for ImapSmtpBackend {
                 .ok_or_else(|| BackendError::NotFound(format!("destination folder '{destination}' does not exist")))?
                 .name
                 .clone();
-            let source = ops::open_folder(&mut s, folder, true).await?;
+            // Use the server's own name so the comparison below is not fooled by case.
+            let source = ops::open_folder(&mut s, &ops::canonical_folder_name(&folders, folder), true).await?;
             if source == dest {
                 return Err(BackendError::InvalidInput("the source and destination folders are the same".into()));
             }
@@ -433,8 +427,9 @@ impl MailBackend for ImapSmtpBackend {
         search::uid_set(uids)?;
         imap_op!(account, secret, OP_TIMEOUT, |s| {
             let folders = ops::list_folders_basic(&mut s).await?;
-            let source = ops::open_folder(&mut s, folder, true).await?;
-            let trash = ops::require_special(&folders, SpecialUse::Trash, "Trash")?;
+            // Same resolution as `delete_target`, which the approval preview shows.
+            let (source, trash) = ops::delete_target(&folders, folder)?;
+            let source = ops::open_folder(&mut s, &source, true).await?;
             let existing = ops::existing_uids(&mut s, uids).await?;
             if existing.is_empty() {
                 return Err(BackendError::NotFound(format!("none of the messages exist in '{source}'")));
@@ -444,11 +439,24 @@ impl MailBackend for ImapSmtpBackend {
                 // already in the Trash: this is the permanent deletion
                 let set = search::uid_set(&existing)?;
                 ops::store_flags(&mut s, &set, true, "\\Deleted").await?;
-                ops::expunge_uids(&mut s, &existing, &caps).await?;
+                if !ops::expunge_uids(&mut s, &existing, &caps).await? {
+                    return Err(BackendError::Other(format!(
+                        "the messages were marked as deleted in '{trash}' but not removed for good: the server \
+                         lacks UIDPLUS and other messages there are also marked as deleted"
+                    )));
+                }
             } else {
                 ops::move_uids(&mut s, &existing, &trash, &caps).await?;
             }
             Ok(DeleteReceipt { deleted: existing.len() as u32, trash_folder: trash })
+        })
+    }
+
+    async fn delete_target(&self, account: &MailAccount, secret: &str, folder: &str) -> BackendResult<DeleteTarget> {
+        imap_op!(account, secret, OP_TIMEOUT, |s| {
+            let folders = ops::list_folders_basic(&mut s).await?;
+            let (source, trash) = ops::delete_target(&folders, folder)?;
+            Ok(DeleteTarget { permanent: source == trash, folder: source, trash_folder: trash })
         })
     }
 }

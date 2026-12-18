@@ -60,7 +60,9 @@ export function useQueueActions() {
       } else if (result.status === "done") {
         toast({ id: `act-${result.id}`, tone: "success", title: t("queue.toast.done"), description: result.summary, action: view });
       } else {
-        toast({ id: `act-${result.id}`, tone: "info", title: t(`status.${result.status}`), description: result.summary, action: view });
+        // Not run (expired, cancelled, still waiting): a warning, never a success.
+        const ran = result.status === "approved" || result.status === "executing";
+        toast({ id: `act-${result.id}`, tone: ran ? "info" : "warning", title: t(`status.${result.status}`), description: result.summary, action: view });
       }
     },
     [client, openInHistory, t],
@@ -78,136 +80,110 @@ export function useQueueActions() {
   const approve = useCallback(
     (action: Action) => {
       patchActionInCaches(client, action.id, { status: "executing", decided_by: "user", decided_at: new Date().toISOString() });
-      approveM.mutate({ id: action.id }, { onSuccess: reportResult, onError: onActionError(t("queue.toast.approveFailed"), action.id) });
+      // mutateAsync, not mutate(…, callbacks): per-call callbacks of mutate() run only for the
+      // latest call, so approving the next item before this one finishes would drop its result.
+      approveM.mutateAsync({ id: action.id }).then(reportResult, onActionError(t("queue.toast.approveFailed"), action.id));
     },
     [approveM, client, onActionError, reportResult, t],
   );
 
   const reject = useCallback(
     (action: Action, note: string | null) =>
-      new Promise<void>((resolve, reject) => {
-        rejectM.mutate(
-          { id: action.id, note },
-          {
-            onSuccess: (result) => {
-              patchActionInCaches(client, action.id, result);
-              toast({ id: `act-${action.id}`, title: t("queue.toast.rejected"), description: note ? t("queue.toast.rejectedWithNote") : t("queue.toast.rejectedNoNote") });
-              resolve();
-            },
-            onError: (e) => {
-              onActionError(t("queue.toast.rejectFailed"), action.id)(e);
-              reject(e);
-            },
-          },
-        );
-      }),
+      rejectM.mutateAsync({ id: action.id, note }).then(
+        (result) => {
+          patchActionInCaches(client, action.id, result);
+          toast({ id: `act-${action.id}`, title: t("queue.toast.rejected"), description: note ? t("queue.toast.rejectedWithNote") : t("queue.toast.rejectedNoNote") });
+        },
+        (e: unknown) => {
+          onActionError(t("queue.toast.rejectFailed"), action.id)(e);
+          throw e;
+        },
+      ),
     [client, onActionError, rejectM, t],
   );
 
   const editAndApprove = useCallback(
-    (action: Action, args: JsonValue, note: string | null) =>
-      new Promise<void>((resolve, reject) => {
-        patchActionInCaches(client, action.id, { status: "executing" });
-        editM.mutate(
-          { id: action.id, args, note },
-          {
-            onSuccess: (result) => {
-              reportResult(result);
-              resolve();
-            },
-            onError: (e) => {
-              onActionError(t("queue.toast.approveFailed"), action.id)(e);
-              reject(e);
-            },
-          },
-        );
-      }),
+    (action: Action, args: JsonValue, note: string | null): Promise<void> => {
+      patchActionInCaches(client, action.id, { status: "executing" });
+      return editM.mutateAsync({ id: action.id, args, note }).then(reportResult, (e: unknown) => {
+        onActionError(t("queue.toast.approveFailed"), action.id)(e);
+        throw e;
+      });
+    },
     [client, editM, onActionError, reportResult, t],
   );
 
   const approveMany = useCallback(
     (ids: string[]) => {
       ids.forEach((id) => patchActionInCaches(client, id, { status: "executing" }));
-      bulkApproveM.mutate(
-        { ids },
-        {
-          onSuccess: (res) => {
-            if (res.failed.length === 0) {
-              toast.success(tn("queue.toast.bulkApproved", res.succeeded.length));
-            } else {
-              toast({
-                tone: "warning",
-                title: t("queue.toast.bulkPartial", { ok: res.succeeded.length, failed: res.failed.length }),
-                description: res.failed.map((f) => f.error).slice(0, 3).join(" · "),
-                duration: 9000,
-              });
-            }
-          },
-          onError: onActionError(t("queue.toast.approveFailed")),
-        },
-      );
+      bulkApproveM.mutateAsync({ ids }).then((res) => {
+        if (res.failed.length === 0) {
+          toast.success(tn("queue.toast.bulkApproved", res.succeeded.length));
+        } else {
+          toast({
+            tone: "warning",
+            title: t("queue.toast.bulkPartial", { ok: res.succeeded.length, failed: res.failed.length }),
+            description: res.failed.map((f) => f.error).slice(0, 3).join(" · "),
+            duration: 9000,
+          });
+        }
+      }, onActionError(t("queue.toast.approveFailed")));
     },
     [bulkApproveM, client, onActionError, t, tn],
   );
 
   const rejectMany = useCallback(
     (ids: string[], note: string | null) =>
-      new Promise<void>((resolve, reject) => {
-        bulkRejectM.mutate(
-          { ids, note },
-          {
-            onSuccess: (res) => {
-              res.succeeded.forEach((id) => patchActionInCaches(client, id, { status: "rejected", decision_note: note }));
-              if (res.failed.length === 0) toast({ title: tn("queue.toast.bulkRejected", res.succeeded.length) });
-              else toast({ tone: "warning", title: t("queue.toast.bulkRejectPartial", { ok: res.succeeded.length, failed: res.failed.length }) });
-              resolve();
-            },
-            onError: (e) => {
-              onActionError(t("queue.toast.rejectFailed"))(e);
-              reject(e);
-            },
-          },
-        );
-      }),
+      bulkRejectM.mutateAsync({ ids, note }).then(
+        (res) => {
+          res.succeeded.forEach((id) => patchActionInCaches(client, id, { status: "rejected", decision_note: note }));
+          if (res.failed.length === 0) toast({ title: tn("queue.toast.bulkRejected", res.succeeded.length) });
+          else toast({ tone: "warning", title: t("queue.toast.bulkRejectPartial", { ok: res.succeeded.length, failed: res.failed.length }) });
+        },
+        (e: unknown) => {
+          onActionError(t("queue.toast.rejectFailed"))(e);
+          throw e;
+        },
+      ),
     [bulkRejectM, client, onActionError, t, tn],
   );
 
   const createRule = useCallback(
-    (action: Action, how: RuleFromAction, description: string) =>
-      new Promise<void>((resolve, reject) => {
-        patchActionInCaches(client, action.id, { status: "executing" });
-        ruleM.mutate(
-          { id: action.id, how },
-          {
-            onSuccess: (rule) => {
-              toast({
-                id: `rule-${rule.id}`,
-                tone: "success",
-                title: t("rule.created"),
-                description,
-                duration: 9000,
-                action: {
-                  label: t("rule.undo"),
-                  onClick: () => {
-                    invoke("auto_rule_delete", { id: rule.id })
-                      .then(() => {
-                        void client.invalidateQueries({ queryKey: qk.autoRules });
-                        toast.info(t("rule.undone"));
-                      })
-                      .catch((e: unknown) => toast.error(t("rule.undoFailed"), { description: errorMessage(e) }));
-                  },
-                },
-              });
-              resolve();
+    (action: Action, how: RuleFromAction, description: string): Promise<void> => {
+      patchActionInCaches(client, action.id, { status: "executing" });
+      return ruleM.mutateAsync({ id: action.id, how }).then(
+        ({ rule, action: result }) => {
+          toast({
+            id: `rule-${rule.id}`,
+            tone: "success",
+            title: t("rule.created"),
+            description,
+            duration: 9000,
+            action: {
+              label: t("rule.undo"),
+              onClick: () => {
+                invoke("auto_rule_delete", { id: rule.id })
+                  .then(() => {
+                    void client.invalidateQueries({ queryKey: qk.autoRules });
+                    toast.info(t("rule.undone"));
+                  })
+                  .catch((e: unknown) => toast.error(t("rule.undoFailed"), { description: errorMessage(e) }));
+              },
             },
-            onError: (e) => {
-              onActionError(t("rule.failed"), action.id)(e);
-              reject(e);
-            },
-          },
-        );
-      }),
-    [client, onActionError, ruleM, t],
+          });
+          // The backend creates the rule only once the action is approved (if it is no longer
+          // pending, the call fails and no rule exists). Running it may still fail (e.g. the
+          // server refused the send): the returned action carries that outcome, reported apart.
+          patchActionInCaches(client, action.id, result);
+          reportResult(result);
+        },
+        (e: unknown) => {
+          onActionError(t("rule.failed"), action.id)(e);
+          throw e;
+        },
+      );
+    },
+    [client, onActionError, reportResult, ruleM, t],
   );
 
   return {

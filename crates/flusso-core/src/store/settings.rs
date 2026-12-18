@@ -25,8 +25,9 @@ pub mod keys {
     pub const INTERNAL_PREFIX: &str = "internal.";
 }
 
-/// Max value of `approval.wait_seconds`.
-pub const MAX_WAIT_SECONDS: u32 = 120;
+/// Max value of `approval.wait_seconds`: the engine never holds a tool call longer than 45 s
+/// (below the 60 s timeout of common MCP clients), see `flusso_engine::MAX_CALL_WAIT`.
+pub const MAX_WAIT_SECONDS: u32 = 45;
 
 fn to_json<T: serde::Serialize>(v: T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
@@ -96,6 +97,8 @@ pub(crate) fn read_settings(c: &Connection) -> Result<Settings> {
             tracing::warn!(key = %k, error = %e, "invalid setting value, using default");
         }
     }
+    // Older versions allowed up to 120 s: clamp so later updates still validate.
+    s.approval.wait_seconds = s.approval.wait_seconds.min(MAX_WAIT_SECONDS);
     Ok(s)
 }
 
@@ -117,7 +120,7 @@ pub(crate) fn validate(s: &Settings) -> Result<()> {
         return bad("server.port must be between 1024 and 65535");
     }
     if s.approval.wait_seconds > MAX_WAIT_SECONDS {
-        return bad("approval.wait_seconds must be between 0 and 120");
+        return bad("approval.wait_seconds must be between 0 and 45");
     }
     if !(1..=720).contains(&s.approval.expire_hours) {
         return bad("approval.expire_hours must be between 1 and 720");
@@ -226,13 +229,13 @@ mod tests {
             .update_settings(&SettingsPatch {
                 server_port: Some(8123),
                 ui_theme: Some(Theme::Dark),
-                approval_wait_seconds: Some(60),
+                approval_wait_seconds: Some(45),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(out.server.port, 8123);
         assert_eq!(s.get_settings().unwrap(), out);
-        assert!(s.update_settings(&SettingsPatch { approval_wait_seconds: Some(121), ..Default::default() }).is_err());
+        assert!(s.update_settings(&SettingsPatch { approval_wait_seconds: Some(46), ..Default::default() }).is_err());
         assert!(s.update_settings(&SettingsPatch { server_port: Some(80), ..Default::default() }).is_err());
         assert_eq!(s.get_settings().unwrap().server.port, 8123, "failed update leaves state unchanged");
     }

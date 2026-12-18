@@ -197,6 +197,32 @@ async fn file_link_escape_is_blocked() {
 }
 
 #[tokio::test]
+async fn overwriting_an_in_root_link_writes_through_it() {
+    let fx = Fixture::new(FolderAccess::ReadWrite);
+    fs::create_dir_all(fx.root.join("shared")).unwrap();
+    fs::write(fx.root.join("shared/notes.txt"), "v1").unwrap();
+    if make_file_link(&fx.root.join("shared/notes.txt"), &fx.root.join("notes.txt")).is_none() {
+        eprintln!("skipping: cannot create a file symlink on this system");
+        return;
+    }
+    let ctx = fx.ctx();
+    fx.backend.write(&ctx, "notes.txt", b"v2", &OVERWRITE).await.unwrap();
+    assert_eq!(fs::read_to_string(fx.root.join("shared/notes.txt")).unwrap(), "v2", "the target is updated");
+    assert!(fs::symlink_metadata(fx.root.join("notes.txt")).unwrap().file_type().is_symlink(), "the link stays");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn new_files_get_the_usual_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new(FolderAccess::ReadWrite);
+    fx.backend.write(&fx.ctx(), "new.txt", b"x", &NEW).await.unwrap();
+    let mode = fs::metadata(fx.root.join("new.txt")).unwrap().permissions().mode() & 0o777;
+    assert_ne!(mode, 0o600, "not the private mode of temporary files");
+    assert_eq!(mode & 0o400, 0o400);
+}
+
+#[tokio::test]
 async fn dangling_link_is_refused() {
     let fx = Fixture::new(FolderAccess::ReadWrite);
     let target = fx.outside.join("will-be-created.txt");

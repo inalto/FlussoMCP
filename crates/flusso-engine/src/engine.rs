@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use flusso_core::backend::{NoopSecretSink, SecretSink, StorageCtx};
 use flusso_core::models::{
-    Action, ActionArgsUpdate, ActionDraftPreview, ActionStatus, ActivityKind, ApiKey, AutoApprove, AutoApproveDuration,
-    AutoRule, BulkFailure, BulkResult, ConnectionTestResult, DecidedBy, Folder, GuidelinesPreview, KeyApproval,
-    MailAccount, NewAction, NewActivity, RuleFromAction, ServerInfo, ServerState, ServerStatus, Settings, ToolApproval,
-    ToolInfo, ToolKind, ToolSettingsPatch, folder_secret_ref, mail_secret_ref,
+    Action, ActionArgsUpdate, ActionDraftPreview, ActionFilter, ActionStatus, ActivityKind, ApiKey, AutoApprove,
+    AutoApproveDuration, AutoRule, BulkFailure, BulkResult, ConnectionTestResult, DecidedBy, Folder, GuidelinesPreview,
+    KeyApproval, MailAccount, NewAction, NewActivity, RuleFromAction, RuleFromActionResult, ServerInfo, ServerState,
+    ServerStatus, Settings, ToolApproval, ToolInfo, ToolKind, ToolSettingsPatch, folder_secret_ref, mail_secret_ref,
 };
 use flusso_core::{
     AppEvent, CoreError, EventBus, MailBackend, Result, SecretVault, StorageBackend, Store, VaultSecretSink, Zeroizing,
@@ -34,6 +34,10 @@ use crate::server::ServerHandle;
 pub const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// Activity rows older than this are purged.
 pub const ACTIVITY_RETENTION_DAYS: i64 = 90;
+/// Longest a `tools/call` waits for an approval before answering "pending". MCP clients
+/// commonly abort a request after about 60 s and some retry it, which would queue the action
+/// a second time; past this the AI is told to poll `flusso_action_status` instead.
+pub const MAX_CALL_WAIT: Duration = Duration::from_secs(45);
 /// Id of transient accounts / folders built from a form (`to_unsaved_*`).
 const UNSAVED_ID: &str = "unsaved";
 /// Max characters of an error stored on an action / activity row.
@@ -197,7 +201,14 @@ pub(crate) struct Inner {
     status: Mutex<ServerStatus>,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
     initialized: AtomicBool,
+    /// Rate limit of the `auth` activity rows: when the last one was written and how many
+    /// failures were not logged since (a client hammering with bad keys must not grow the
+    /// database by one row per request).
+    auth_log: Mutex<(Option<Instant>, u64)>,
 }
+
+/// At most one `auth` failure row per this interval (the others are counted in the next one).
+const AUTH_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -338,6 +349,7 @@ impl Engine {
                 status: Mutex::new(status),
                 lifecycle: tokio::sync::Mutex::new(Lifecycle { server: None, housekeeping: None }),
                 initialized: AtomicBool::new(false),
+                auth_log: Mutex::new((None, 0)),
             }),
         }
     }
@@ -498,10 +510,58 @@ impl Engine {
         self.inner.publish_queue();
     }
 
+    /// Revokes an API key; its pending actions are cancelled (by the store) and their waiters
+    /// and the queue are told at once.
+    pub fn revoke_api_key(&self, id: &str) -> Result<ApiKey> {
+        let pending = self.pending_of_key(id)?;
+        let key = self.inner.store.revoke_api_key(id)?;
+        self.after_key_removed(&pending);
+        Ok(key)
+    }
+
+    /// Deletes an API key; like [`Engine::revoke_api_key`] for its pending actions.
+    pub fn delete_api_key(&self, id: &str) -> Result<()> {
+        let pending = self.pending_of_key(id)?;
+        self.inner.store.delete_api_key(id)?;
+        self.after_key_removed(&pending);
+        Ok(())
+    }
+
+    fn pending_of_key(&self, id: &str) -> Result<Vec<String>> {
+        let page = self.inner.store.list_actions(&ActionFilter {
+            statuses: vec![ActionStatus::Pending],
+            api_key_id: Some(id.to_owned()),
+            limit: Some(1000),
+            ..Default::default()
+        })?;
+        Ok(page.items.into_iter().map(|a| a.id).collect())
+    }
+
+    fn after_key_removed(&self, pending: &[String]) {
+        for id in pending {
+            self.inner.notify_final(id);
+        }
+        if !pending.is_empty() {
+            self.inner.log_system(
+                format!("{} azioni in attesa annullate: chiave API revocata o eliminata", pending.len()),
+                None,
+            );
+        }
+        self.inner.publish_queue();
+    }
+
     fn initialize(&self) -> Result<()> {
-        if self.inner.initialized.swap(true, Ordering::SeqCst) {
+        if self.inner.initialized.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.initialize_once()?;
+        // Only after success: a failed start (e.g. database busy) retries the recovery of
+        // interrupted actions on the next start instead of skipping it for good.
+        self.inner.initialized.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn initialize_once(&self) -> Result<()> {
         self.inner.store.ensure_tools_registered(&catalog::registrations())?;
         let stale = self.inner.store.fail_stale_actions()?;
         for id in &stale {
@@ -531,7 +591,7 @@ impl Engine {
     }
 
     /// One sweep: expires overdue pending actions, ends an elapsed auto-approve window and
-    /// purges old activity. Runs every [`HOUSEKEEPING_INTERVAL`] after [`Engine::start`].
+    /// purges old activity and finished actions. Runs every [`HOUSEKEEPING_INTERVAL`] after [`Engine::start`].
     pub fn run_housekeeping(&self) -> Result<()> {
         let inner = &self.inner;
         let expired = inner.store.expire_overdue_actions(now())?;
@@ -559,10 +619,14 @@ impl Engine {
             _ => true,
         };
         if due {
-            let n = inner.store.purge_activity_before(now() - chrono::Duration::days(ACTIVITY_RETENTION_DAYS))?;
+            let cutoff = now() - chrono::Duration::days(ACTIVITY_RETENTION_DAYS);
+            let n = inner.store.purge_activity_before(cutoff)?;
+            // Finished actions follow the same retention (their arguments can hold whole email
+            // bodies and file contents); pending / running ones are never purged.
+            let m = inner.store.purge_actions_before(cutoff)?;
             inner.store.set_setting_value(marker, &json!(flusso_core::util::ts_to_sql(&now())))?;
-            if n > 0 {
-                tracing::info!(rows = n, "old activity purged");
+            if n > 0 || m > 0 {
+                tracing::info!(activity = n, actions = m, "old history purged");
             }
         }
         Ok(())
@@ -638,12 +702,26 @@ impl Engine {
     }
 
     fn log_auth_failure(&self, why: &str) {
+        let suppressed = {
+            let mut g = lock(&self.inner.auth_log);
+            let (last, skipped) = &mut *g;
+            if last.is_some_and(|t| t.elapsed() < AUTH_LOG_INTERVAL) {
+                *skipped += 1;
+                return;
+            }
+            *last = Some(Instant::now());
+            std::mem::take(skipped)
+        };
+        let mut summary = format!("Accesso MCP rifiutato: {why}");
+        if suppressed > 0 {
+            summary.push_str(&format!(" (e altri {suppressed} tentativi rifiutati poco prima)"));
+        }
         self.inner.log(NewActivity {
             api_key_id: None,
             api_key_name: None,
             kind: ActivityKind::Auth,
             tool: None,
-            summary: format!("Accesso MCP rifiutato: {why}"),
+            summary,
             ok: false,
             error: Some(why.to_owned()),
             duration_ms: None,
@@ -813,7 +891,7 @@ impl Engine {
                     started,
                     Some(action.id.clone()),
                 );
-                let wait = Duration::from_secs(u64::from(settings.approval.wait_seconds));
+                let wait = Duration::from_secs(u64::from(settings.approval.wait_seconds)).min(MAX_CALL_WAIT);
                 let a = self.wait_for_final(&action.id, wait).await?;
                 Ok(ToolResult::from_action(&a, true))
             }
@@ -1033,17 +1111,27 @@ impl Engine {
         out
     }
 
-    /// "Approva sempre azioni come questa": creates the rule and, if the action is still
-    /// pending, approves and runs it.
-    pub async fn create_rule_from_action(&self, id: &str, how: &RuleFromAction) -> Result<AutoRule> {
-        let rule = self.inner.store.create_rule_from_action(id, how)?;
-        self.inner.log_system(format!("Nuova regola automatica per {}", rule.tool), Some(id.to_owned()));
-        if self.inner.store.get_action(id)?.status == ActionStatus::Pending
-            && let Err(e) = self.approve(id, Some("Approvata creando una regola automatica".into())).await
-        {
-            tracing::info!(error = %e, "action not approved while creating the rule");
+    /// "Approva sempre azioni come questa": creates the rule, then approves and runs the
+    /// (pending) action. If the action can no longer be approved (expired, decided meanwhile)
+    /// the rule is removed again and the error returned: the user never ends up with a new
+    /// standing permission while believing the action itself ran. A failed *execution* keeps
+    /// the rule (the action was approved; its outcome is in the returned action).
+    pub async fn create_rule_from_action(&self, id: &str, how: &RuleFromAction) -> Result<RuleFromActionResult> {
+        if self.inner.store.get_action(id)?.status != ActionStatus::Pending {
+            return Err(self.not_pending(id));
         }
-        Ok(rule)
+        let rule = self.inner.store.create_rule_from_action(id, how)?;
+        let action = match self.approve(id, Some("Approvata creando una regola automatica".into())).await {
+            Ok(action) => action,
+            Err(e) => {
+                if let Err(del) = self.inner.store.delete_auto_rule(&rule.id) {
+                    tracing::error!(error = %del, "cannot remove the rule of an action that was not approved");
+                }
+                return Err(e);
+            }
+        };
+        self.inner.log_system(format!("Nuova regola automatica per {}", rule.tool), Some(id.to_owned()));
+        Ok(RuleFromActionResult { rule, action })
     }
 
     // ------------------------------------------------------------------------------ connection tests

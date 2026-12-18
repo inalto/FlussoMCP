@@ -64,6 +64,9 @@ jobs:
       - name: i18n dictionaries (it/en parity)
         run: npm run check:i18n
 
+      - name: Frontend unit tests
+        run: npm test
+
       - name: Rust formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

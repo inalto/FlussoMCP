@@ -14,8 +14,9 @@ use crate::error::ToolError;
 pub const MAX_WRITE_BYTES: usize = 10 * 1024 * 1024;
 /// Longest subject accepted.
 const MAX_SUBJECT_CHARS: usize = 998;
-/// Longest mail body accepted (characters).
-const MAX_BODY_CHARS: usize = 2_000_000;
+/// Longest mail body accepted (characters). The approval preview shows the whole body (it is
+/// never cut, so nothing can hide below the cut), which keeps this bound modest.
+const MAX_BODY_CHARS: usize = 500_000;
 
 /// Parses arguments into a typed struct with a readable error for the model.
 pub fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
@@ -102,7 +103,7 @@ fn check_subject(subject: &str) -> Result<(), ToolError> {
 
 fn check_body(body: &str) -> Result<(), ToolError> {
     if body.chars().count() > MAX_BODY_CHARS {
-        return Err(ToolError::invalid("the body is too long"));
+        return Err(ToolError::invalid(format!("the body is too long (at most {MAX_BODY_CHARS} characters)")));
     }
     Ok(())
 }
@@ -379,6 +380,10 @@ pub struct FilesListArgs {
     pub folder: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -388,6 +393,8 @@ pub struct FilesReadArgs {
     pub path: String,
     #[serde(default)]
     pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub offset: Option<u64>,
     #[serde(default)]
     pub allow_base64: bool,
 }

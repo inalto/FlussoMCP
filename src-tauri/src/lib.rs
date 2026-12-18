@@ -25,7 +25,7 @@ use flusso_engine::Engine;
 use flusso_files::FilesBackend;
 use flusso_mail::ImapSmtpBackend;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 
 pub use commands::COMMAND_NAMES;
 use error::CmdError;
@@ -81,6 +81,23 @@ async fn startup() -> Result<Core, StartupFailure> {
     Ok(Core::new(paths, store, vault, engine))
 }
 
+/// Windows raises no window event when only the taskbar theme changes (custom colour mode):
+/// re-check it now and then so the tray glyph stays readable.
+fn spawn_tray_theme_watch(app: AppHandle) {
+    if !cfg!(windows) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            if let Some(t) = app.try_state::<tray::Tray>() {
+                t.refresh_theme_if_changed();
+            }
+        }
+    });
+}
+
 /// Daily automatic backup with rotation (off the UI thread).
 fn spawn_auto_backup(core: Arc<Core>) {
     tauri::async_runtime::spawn(async move {
@@ -115,42 +132,15 @@ fn setup(app: &mut tauri::App) {
                 Err(e) => tracing::error!(error = %e, "cannot create the tray icon"),
             }
             events::spawn_forwarder(handle.clone(), core.clone());
+            spawn_tray_theme_watch(handle.clone());
             core.engine.publish_queue_changed();
             spawn_auto_backup(core);
         }
         Err(StartupFailure::MasterKey { store, paths, detail }) => {
             tracing::error!(error = %detail, "vault master key problem");
-            app.manage(AppState::failed(CoreError::MasterKey(detail).into()));
+            app.manage(AppState::failed(CoreError::MasterKey(detail.clone()).into()));
             hide_main(&handle);
-            let app2 = handle.clone();
-            handle
-                .dialog()
-                .message(
-                    "La chiave principale che protegge le password salvate non è disponibile o non \
-                     corrisponde (per esempio dopo aver copiato i dati su un altro computer).\n\n\
-                     Puoi reimpostarla: la configurazione resta, ma le password di account email e \
-                     cartelle remote andranno inserite di nuovo.\n\nIn alternativa esci e ripristina \
-                     il portachiavi di sistema o il file master.key.",
-                )
-                .title("FlussoMCP: segreti non accessibili")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom("Reimposta i segreti".into(), "Esci".into()))
-                .show(move |reset| {
-                    if !reset {
-                        app2.exit(1);
-                        return;
-                    }
-                    match SecretVault::reset_master_key(store, &paths) {
-                        Ok(_) => {
-                            tracing::warn!("vault master key reset by the user");
-                            app2.restart();
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "vault reset failed");
-                            fatal_dialog(&app2, &CmdError::from(e));
-                        }
-                    }
-                });
+            master_key_dialog(&handle, store, paths, detail);
         }
         Err(StartupFailure::Fatal(e)) => {
             tracing::error!(error = %e, "startup failed");
@@ -159,6 +149,76 @@ fn setup(app: &mut tauri::App) {
             fatal_dialog(&handle, &e);
         }
     }
+}
+
+const MK_RETRY: &str = "Riprova";
+const MK_RESET: &str = "Reimposta i segreti…";
+const MK_QUIT: &str = "Esci";
+const MK_KEEP: &str = "Non eliminare";
+const MK_CONFIRM_RESET: &str = "Elimina le password salvate";
+
+/// The vault master key cannot be read. The safe choices come first (the default button
+/// retries, closing the dialog quits): the key may only be temporarily unreadable (a locked
+/// keyring, a D-Bus session not ready yet), and a reset deletes every stored password. The
+/// reset needs a second, explicit confirmation.
+fn master_key_dialog(handle: &AppHandle, store: Store, paths: DataPaths, detail: String) {
+    let app2 = handle.clone();
+    handle
+        .dialog()
+        .message(format!(
+            "La chiave principale che protegge le password salvate non è disponibile o non \
+             corrisponde.\n\nSe il portachiavi di sistema è bloccato o non è ancora pronto, \
+             sbloccalo e scegli «{MK_RETRY}». Se hai copiato i dati da un altro computer, \
+             ripristina il file master.key o il portachiavi.\n\nSolo se la chiave è persa davvero \
+             scegli «{MK_RESET}»: la configurazione resta, ma tutte le password di account email e \
+             cartelle remote verranno eliminate e andranno inserite di nuovo.\n\nDettaglio tecnico: \
+             {detail}"
+        ))
+        .title("FlussoMCP: segreti non accessibili")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(MK_RETRY.into(), MK_RESET.into(), MK_QUIT.into()))
+        .show_with_result(move |r| match r {
+            MessageDialogResult::Custom(l) if l == MK_RETRY => app2.restart(),
+            MessageDialogResult::Yes => app2.restart(),
+            MessageDialogResult::Custom(l) if l == MK_RESET => confirm_master_key_reset(&app2, store, paths),
+            MessageDialogResult::No => confirm_master_key_reset(&app2, store, paths),
+            _ => app2.exit(1),
+        });
+}
+
+fn confirm_master_key_reset(app: &AppHandle, store: Store, paths: DataPaths) {
+    let app2 = app.clone();
+    app.dialog()
+        .message(
+            "Eliminare davvero tutte le password salvate (account email, WebDAV, Google Drive)? \
+             L'operazione non si può annullare.",
+        )
+        .title("FlussoMCP: conferma")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(MK_KEEP.into(), MK_CONFIRM_RESET.into(), MK_QUIT.into()))
+        .show_with_result(move |r| {
+            match &r {
+                MessageDialogResult::Custom(l) if l == MK_CONFIRM_RESET => {}
+                MessageDialogResult::No => {}
+                // "Non eliminare" restarts (the key may be readable now), anything else quits.
+                MessageDialogResult::Custom(l) if l == MK_KEEP => app2.restart(),
+                MessageDialogResult::Yes => app2.restart(),
+                _ => {
+                    app2.exit(1);
+                    return;
+                }
+            }
+            match SecretVault::reset_master_key(store, &paths) {
+                Ok(_) => {
+                    tracing::warn!("vault master key reset by the user");
+                    app2.restart();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "vault reset failed");
+                    fatal_dialog(&app2, &CmdError::from(e));
+                }
+            }
+        });
 }
 
 fn hide_main(app: &AppHandle) {
@@ -230,6 +290,10 @@ pub fn run() {
                 if close_to_tray(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
+                    #[cfg(target_os = "linux")]
+                    if let Some(core) = window.app_handle().try_state::<AppState>().and_then(|s| s.try_core()) {
+                        events::notify_hidden_to_tray(window.app_handle(), &core);
+                    }
                 }
             }
             WindowEvent::ThemeChanged(_) => {

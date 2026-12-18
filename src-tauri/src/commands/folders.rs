@@ -158,7 +158,7 @@ pub async fn folder_delete(state: State<'_, AppState>, id: String) -> CmdResult<
 pub async fn folder_test(state: State<'_, AppState>, id: String) -> CmdResult<ConnectionTestResult> {
     let core = state.core()?;
     let folder = core.store.get_folder(&id)?;
-    Ok(core.engine.test_folder(&folder, None).await)
+    Ok(crate::error::localize_test(core.engine.test_folder(&folder, None).await))
 }
 
 fn missing_credential(provider: FolderProvider) -> ConnectionTestResult {
@@ -202,7 +202,7 @@ pub async fn folder_test_settings(
     if secret.is_none() && provider != FolderProvider::Local {
         return Ok(missing_credential(provider));
     }
-    Ok(core.engine.test_folder(&folder, secret.as_deref().map(String::as_str)).await)
+    Ok(crate::error::localize_test(core.engine.test_folder(&folder, secret.as_deref().map(String::as_str)).await))
 }
 
 /// Native directory picker; `null` if cancelled.

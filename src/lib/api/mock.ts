@@ -30,7 +30,9 @@ import type {
   ImportCounts,
   JsonValue,
   MailAccount,
+  MailAccountInput,
   MailAddress,
+  MailSecurity,
   Page,
   ServerStatus,
   Settings,
@@ -241,6 +243,7 @@ function buildPreview(action: Action, args: JsonValue): { summary: string; previ
       to,
       cc: tool === "mail_reply" ? (prev?.cc ?? []) : addresses(a.cc),
       bcc: tool === "mail_reply" ? (prev?.bcc ?? []) : addresses(a.bcc),
+      reply_to: tool === "mail_reply" ? (prev?.reply_to ?? []) : addresses(a.reply_to),
       subject,
       body_text: quote ? `${body}\n${quote}` : body,
     });
@@ -306,8 +309,11 @@ function resultFor(action: Action): { ok: true; result: JsonValue } | { ok: fals
       return { ok: true, result: { moved: Array.isArray(a.uids) ? a.uids.length : 0, destination: a.destination ?? null } };
     case "mail_set_flags":
       return { ok: true, result: { updated: Array.isArray(a.uids) ? a.uids.length : 0 } };
-    case "mail_delete":
-      return { ok: true, result: { moved_to_trash: Array.isArray(a.uids) ? a.uids.length : 0 } };
+    case "mail_delete": {
+      const n = Array.isArray(a.uids) ? a.uids.length : 0;
+      const permanent = action.preview?.type === "operation" && action.preview.destructive_permanent;
+      return { ok: true, result: permanent ? { deleted: n, permanent: true } : { moved_to_trash: n } };
+    }
     case "files_write":
       return { ok: true, result: { path: a.path ?? null, size: new TextEncoder().encode(str(a.content)).length, created: action.preview?.type === "file" && action.preview.operation === "create" } };
     case "files_mkdir":
@@ -409,12 +415,44 @@ function visibleTagsForKey(keyId: string | null | undefined): string[] | null {
 // Connection test
 // ---------------------------------------------------------------------------------------------
 
-async function fakeTest(ok: boolean, okMessage: string, failMessage: string, details: string[]): Promise<ConnectionTestResult> {
+async function fakeTest(ok: boolean, okMessage: string, failMessage: string, details: string[], errorCode = "auth_failed"): Promise<ConnectionTestResult> {
   await sleep(900 + Math.random() * 700);
   return ok
     ? { ok: true, message: okMessage, latency_ms: 120 + Math.round(Math.random() * 180), details, error_code: null }
-    : { ok: false, message: failMessage, latency_ms: null, details: [], error_code: "auth_failed" };
+    : { ok: false, message: failMessage, latency_ms: 300 + Math.round(Math.random() * 400), details: [], error_code: errorCode };
 }
+
+/** Same wording as flusso-mail's `test_connection` (conn::security_label and lib.rs). */
+const securityLabel = (s: MailSecurity) => (s === "tls" ? "TLS" : s === "starttls" ? "STARTTLS" : "senza cifratura");
+
+function mailTestDetails(a: Pick<MailAccountInput, "imap_security" | "smtp_security" | "can_send">, inbox: number): string[] {
+  return [
+    `IMAP ok (${securityLabel(a.imap_security)}): ${inbox} messaggi in INBOX; estensioni: MOVE, UIDPLUS, SPECIAL-USE`,
+    a.can_send ? `SMTP ok (${securityLabel(a.smtp_security)})` : "SMTP non provato: l'invio è disattivato per questo account",
+  ];
+}
+
+// Backend errors read "<kind>: <protocol>: <server text>" (BackendError Display + with_context).
+const MAIL_AUTH_FAILED = "authentication failed: IMAP: [AUTHENTICATIONFAILED] Invalid credentials (Failure); SMTP: 535 5.7.8 Username and Password not accepted";
+
+/** Like the store: revoking or deleting a key cancels what it still has in the queue. */
+function cancelPendingOfKey(keyId: string): void {
+  let changed = false;
+  for (const a of state.actions) {
+    if (a.api_key_id !== keyId || a.status !== "pending") continue;
+    a.status = "cancelled";
+    a.decided_at = nowIso();
+    a.decided_by = "system";
+    a.decision_note = "Annullata: la chiave API che l'ha chiesta è stata revocata o eliminata";
+    changed = true;
+  }
+  if (changed) emitQueue();
+}
+
+const IMPORT_SECURITY_WARNINGS = [
+  "ATTENZIONE: la chiave API «Claude Desktop» può chiedere azioni esecutive (invio email, scrittura e cancellazione di file). Chi conosce questa chiave può usarla: importala solo se l'hai creata tu",
+  "ATTENZIONE: regola automatica: «mail_save_draft» richiesto da qualunque chiave su qualunque risorsa verrà approvato ed eseguito senza chiedere",
+];
 
 const emptyCounts = (): ImportCounts => ({
   tags: 0,
@@ -548,8 +586,10 @@ const handlers = {
       hits: 1,
     };
     state.rules.push(rule);
-    void decideAndExecute(a, `rule:${rule.id}`, null).catch(() => undefined);
-    return clone(rule);
+    // Like the engine: approve and run now. A failed run keeps the rule (the action was
+    // approved) and is reported through the returned action.
+    await decideAndExecute(a, `rule:${rule.id}`, null).catch(() => undefined);
+    return { rule: clone(rule), action: clone(a) };
   },
   auto_approve_set: ({ duration }) => {
     const value =
@@ -625,10 +665,7 @@ const handlers = {
   },
   mail_account_test: async ({ id }) => {
     const acc = findOr404(state.mailAccounts, id, "Account");
-    const res = await fakeTest(!!acc.secret_ref, "Connessione riuscita (IMAP e SMTP)", "Autenticazione non riuscita: password mancante", [
-      `IMAP ${acc.imap_host}:${acc.imap_port} — ok, 14 cartelle`,
-      `SMTP ${acc.smtp_host}:${acc.smtp_port} — ok`,
-    ]);
+    const res = await fakeTest(!!acc.secret_ref, "Connessione riuscita (IMAP e SMTP)", MAIL_AUTH_FAILED, mailTestDetails(acc, 1287));
     acc.last_check_at = nowIso();
     acc.last_check_ok = res.ok;
     acc.last_check_error = res.ok ? null : res.message;
@@ -636,10 +673,10 @@ const handlers = {
   },
   mail_account_test_settings: ({ input, password, account_id }) => {
     const stored = account_id ? state.mailAccounts.find((m) => m.id === account_id)?.secret_ref : null;
-    return fakeTest(!!(password || stored) && !input.imap_host.includes("errato"), "Connessione riuscita (IMAP e SMTP)", "Autenticazione non riuscita: controlla utente e password", [
-      `IMAP ${input.imap_host}:${input.imap_port} — ok`,
-      `SMTP ${input.smtp_host}:${input.smtp_port} — ok`,
-    ]);
+    if (input.imap_host.includes("errato")) {
+      return fakeTest(false, "", `network error: IMAP: cannot connect to ${input.imap_host}:${input.imap_port}: host not found`, [], "network");
+    }
+    return fakeTest(!!(password || stored), "Connessione riuscita (IMAP e SMTP)", MAIL_AUTH_FAILED, mailTestDetails(input, 1287));
   },
 
   // ------------------------------------------------------------------ Categories and folders
@@ -894,12 +931,14 @@ const handlers = {
   api_key_revoke: ({ id }) => {
     const key = findOr404(state.apiKeys, id, "Chiave");
     key.revoked_at ??= nowIso();
+    cancelPendingOfKey(id);
     return clone(key);
   },
   api_key_delete: ({ id }) => {
     findOr404(state.apiKeys, id, "Chiave");
     state.apiKeys = state.apiKeys.filter((k) => k.id !== id);
     state.rules = state.rules.filter((r) => r.api_key_id !== id);
+    cancelPendingOfKey(id);
     return null;
   },
   server_info: () => {
@@ -931,7 +970,7 @@ const handlers = {
     };
     if (patch.server_port != null) s.server.port = range(patch.server_port, 1024, 65535, "Porta");
     if (patch.server_bind_lan != null) s.server.bind_lan = patch.server_bind_lan;
-    if (patch.approval_wait_seconds != null) s.approval.wait_seconds = range(patch.approval_wait_seconds, 0, 120, "Attesa");
+    if (patch.approval_wait_seconds != null) s.approval.wait_seconds = range(patch.approval_wait_seconds, 0, 45, "Attesa");
     if (patch.approval_expire_hours != null) s.approval.expire_hours = range(patch.approval_expire_hours, 1, 720, "Scadenza");
     if (patch.ui_theme != null) s.ui.theme = patch.ui_theme;
     if (patch.ui_language != null) s.ui.language = patch.ui_language;
@@ -961,14 +1000,19 @@ const handlers = {
           { kind: "tag", id: "x", name: "clienti", resolution: "merge_by_name" },
         ],
         has_secrets: true,
-        warnings: [],
+        // Same wording as flusso-core (config.rs): security warnings start with "ATTENZIONE:".
+        warnings: IMPORT_SECURITY_WARNINGS,
       },
     };
   },
   config_import_apply: async ({ mode, passphrase }) => {
     await sleep(900);
     if (passphrase !== undefined && passphrase !== null && passphrase !== "" && passphrase !== "passphrase") fail("wrong_passphrase", "Passphrase errata: nessuna modifica applicata");
-    return { mode, counts: { ...currentCounts(), secrets: passphrase ? 4 : 0 }, warnings: passphrase ? [] : ["Segreti non importati: serve la passphrase"] };
+    return {
+      mode,
+      counts: { ...currentCounts(), secrets: passphrase ? 4 : 0 },
+      warnings: [...IMPORT_SECURITY_WARNINGS, ...(passphrase ? [] : ["Password non importate: nessuna passphrase indicata"])],
+    };
   },
   backup_now: async () => {
     await sleep(600);

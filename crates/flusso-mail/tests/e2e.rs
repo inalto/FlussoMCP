@@ -83,7 +83,7 @@ async fn test_connection_reports_imap_and_smtp() {
     let e = env().await;
     let r = e.backend.test_connection(&e.account, PASSWORD).await.unwrap();
     assert_eq!(r.details.len(), 2, "{:?}", r.details);
-    assert!(r.details[0].starts_with("IMAP ok (no encryption): 3 messages in INBOX"), "{:?}", r.details);
+    assert!(r.details[0].starts_with("IMAP ok (senza cifratura): 3 messaggi in INBOX"), "{:?}", r.details);
     assert!(r.details[0].contains("MOVE"), "{:?}", r.details);
     assert!(r.details[1].starts_with("SMTP ok"), "{:?}", r.details);
 }
@@ -241,7 +241,7 @@ async fn prepare_reply_all_and_forward() {
     assert_eq!(m.references, vec!["<m2@example.org>".to_string()]);
     assert!(m.body_text.starts_with("Va bene."));
     assert!(m.body_text.contains("> Domani alle 10?"));
-    assert!(m.body_text.contains("-- \nMe\nExample Inc."));
+    assert!(!m.body_text.contains("Example Inc."), "the signature is added by the engine, not here");
 
     let fwd = ReplyRequest {
         mode: ReplyMode::Forward,
@@ -286,7 +286,7 @@ async fn send_delivers_over_smtp_and_copies_to_sent() {
     assert!(sent[0].data.contains("Subject: Prova invio"), "{}", sent[0].data);
     assert!(sent[0].data.contains(&format!("Message-ID: {}", r.message_id)), "{}", sent[0].data);
     assert!(sent[0].data.contains("Testo del messaggio"));
-    assert!(sent[0].data.contains("Example Inc."), "signature appended");
+    assert!(!sent[0].data.contains("Example Inc."), "the backend sends exactly the approved body (no signature)");
     assert!(!sent[0].data.contains("hidden@example.org"), "Bcc must not reach the wire");
 
     let st = e.imap.lock().unwrap();
@@ -384,4 +384,25 @@ async fn fetch_summaries_keeps_requested_order() {
     let e = env().await;
     let s = e.backend.fetch_summaries(&e.account, PASSWORD, "INBOX", &[2, 1, 77]).await.unwrap();
     assert_eq!(s.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![2, 1]);
+}
+
+#[tokio::test]
+async fn delete_target_matches_what_delete_does() {
+    let e = env().await;
+    let t = e.backend.delete_target(&e.account, PASSWORD, "INBOX").await.unwrap();
+    assert_eq!((t.folder.as_str(), t.trash_folder.as_str(), t.permanent), ("INBOX", "Trash", false));
+    // aliases and case differences resolve to the real Trash: that deletion is permanent
+    for name in ["trash", "Bin", "TRASH"] {
+        let t = e.backend.delete_target(&e.account, PASSWORD, name).await.unwrap();
+        assert_eq!((t.folder.as_str(), t.permanent), ("Trash", true), "{name}");
+    }
+    let err = e.backend.delete_target(&e.account, PASSWORD, "Nowhere").await.unwrap_err();
+    assert!(matches!(err, BackendError::NotFound(_)), "{err:?}");
+
+    // a delete "from trash" (lower case) really expunges instead of moving Trash into itself
+    e.backend.delete_messages(&e.account, PASSWORD, "INBOX", &[2]).await.unwrap();
+    let trash_uid = e.imap.lock().unwrap().folder("Trash").msgs[0].uid;
+    let r = e.backend.delete_messages(&e.account, PASSWORD, "trash", &[trash_uid]).await.unwrap();
+    assert_eq!((r.deleted, r.trash_folder.as_str()), (1, "Trash"));
+    assert!(e.imap.lock().unwrap().folder("Trash").msgs.is_empty());
 }

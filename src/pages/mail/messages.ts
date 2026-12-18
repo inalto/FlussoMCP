@@ -100,6 +100,7 @@ export const mailMessages = {
     "v.password": "Inserisci la password (o la password per le app)",
     "v.host": "Inserisci l'indirizzo del server",
     "v.hostBad": "L'indirizzo non deve contenere spazi, «/» o «:»",
+    "v.hostOauth": "Outlook e Microsoft 365 accettano solo l'accesso con OAuth, che Flusso non supporta ancora: con la password la connessione non funziona.",
     "v.port": "La porta è un numero tra 1 e 65535",
 
     "test.title": "Prova connessione",
@@ -230,6 +231,7 @@ export const mailMessages = {
     "v.password": "Enter the password (or the app password)",
     "v.host": "Enter the server address",
     "v.hostBad": "The address must not contain spaces, \"/\" or \":\"",
+    "v.hostOauth": "Outlook and Microsoft 365 accept only OAuth sign-in, which Flusso doesn't support yet: a password won't connect.",
     "v.port": "The port is a number between 1 and 65535",
 
     "test.title": "Test connection",

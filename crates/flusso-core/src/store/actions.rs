@@ -258,6 +258,12 @@ impl Store {
         })
     }
 
+    /// Cancels every pending action requested by an API key (the key was revoked or deleted):
+    /// they can no longer be approved by mistake. Returns their ids.
+    pub fn cancel_pending_actions_of_key(&self, api_key_id: &str, note: &str) -> Result<Vec<String>> {
+        self.with_conn(|c| cancel_pending_of_key(c, api_key_id, note))
+    }
+
     /// Deletes actions in a final state created before `before`. Returns how many.
     pub fn purge_actions_before(&self, before: Timestamp) -> Result<usize> {
         self.with_conn(|c| {
@@ -268,6 +274,30 @@ impl Store {
             )?)
         })
     }
+}
+
+pub(crate) fn cancel_pending_of_key(c: &Connection, api_key_id: &str, note: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare(
+        "UPDATE actions SET status = 'cancelled', decided_at = ?2, decided_by = 'system', decision_note = ?3
+         WHERE api_key_id = ?1 AND status = 'pending' RETURNING id",
+    )?;
+    Ok(st
+        .query_map(params![api_key_id, ts_to_sql(&now()), note], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
+/// Note stored on actions voided by a backup restore.
+pub const RESTORED_NOTE: &str = "Annullata: il database è stato ripristinato da un backup";
+
+/// After a backup restore: every action that was not final when the backup was taken is
+/// cancelled (`decided_by = system`), so an action that already ran after the backup cannot
+/// come back as `pending` and be approved (and executed) a second time. Returns how many.
+pub(crate) fn void_unfinished_actions(c: &Connection) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE actions SET status = 'cancelled', decided_at = ?1, decided_by = 'system', decision_note = ?2
+         WHERE status IN ('pending', 'approved', 'executing')",
+        params![ts_to_sql(&now()), RESTORED_NOTE],
+    )?)
 }
 
 #[cfg(test)]
@@ -289,6 +319,7 @@ pub(crate) mod tests {
                 fields: vec![],
                 items: vec!["a.txt".into()],
                 destructive: true,
+                destructive_permanent: false,
             })),
             resource_kind: Some(ResourceKind::Folder),
             resource_id: Some("f1".into()),

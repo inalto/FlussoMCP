@@ -196,7 +196,7 @@ pub fn security_label(s: MailSecurity) -> &'static str {
     match s {
         MailSecurity::Tls => "TLS",
         MailSecurity::Starttls => "STARTTLS",
-        MailSecurity::None => "no encryption",
+        MailSecurity::None => "senza cifratura",
     }
 }
 

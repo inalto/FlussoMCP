@@ -655,13 +655,15 @@ async fn rule_from_action_approves_it_and_future_calls() {
     let (key, _) = h.key("Claude", exec_scopes());
     let r = call(&h, &key, "mail_set_flags", json!({"account": "Lavoro", "uids": [3], "seen": true})).await;
     let id = r.structured["action_id"].as_str().unwrap().to_owned();
-    let rule = h
+    let out = h
         .engine
         .create_rule_from_action(&id, &RuleFromAction { same_key: true, same_resource: true, note: None })
         .await
         .unwrap();
+    let rule = out.rule;
     assert_eq!(rule.api_key_id.as_deref(), Some(key.id.as_str()));
     assert_eq!(rule.resource_id.as_deref(), Some(h.account.id.as_str()));
+    assert_eq!(out.action.status, ActionStatus::Done, "the final action is returned");
     assert_eq!(h.store.get_action(&id).unwrap().status, ActionStatus::Done);
     let r = call(&h, &key, "mail_set_flags", json!({"account": "Lavoro", "uids": [4], "flagged": true})).await;
     assert_eq!(status(&r), "done");

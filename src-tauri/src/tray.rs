@@ -49,6 +49,22 @@ pub struct Tray {
     pause: MenuItem<Wry>,
     quit: MenuItem<Wry>,
     view: Mutex<View>,
+    /// Bar brightness the current glyph was picked for (re-checked on every update: Windows
+    /// raises no window event when only the taskbar theme changes).
+    bar_light: Mutex<bool>,
+}
+
+/// Whether the glyph for a light bar is needed (macOS uses template images: always `false`).
+fn bar_light_now(app: &AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bar_is_light(app)
+    }
 }
 
 /// Whether the system bar (Windows taskbar) is light. Unknown -> dark (Windows 11 default).
@@ -163,7 +179,7 @@ impl Tray {
             builder = if cfg!(target_os = "macos") { builder.icon_templated(img) } else { builder.icon(img) };
         }
         let icon = builder.build(app)?;
-        Ok(Self { icon, open, pause, quit, view: Mutex::new(view) })
+        Ok(Self { icon, open, pause, quit, view: Mutex::new(view), bar_light: Mutex::new(bar_light_now(app)) })
     }
 
     fn update(&self, f: impl FnOnce(&mut View)) {
@@ -174,6 +190,7 @@ impl Tray {
             (before, *v)
         };
         if before == after {
+            self.refresh_theme_if_changed();
             return;
         }
         self.apply(&before, &after, false);
@@ -181,7 +198,12 @@ impl Tray {
 
     fn apply(&self, before: &View, after: &View, force_icon: bool) {
         let app = self.icon.app_handle();
-        if (force_icon || (before.pending > 0) != (after.pending > 0))
+        let light = bar_light_now(app);
+        let theme_changed = {
+            let mut last = self.bar_light.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *last, light) != light
+        };
+        if (force_icon || theme_changed || (before.pending > 0) != (after.pending > 0))
             && let Some(img) = icon_image(app, after.pending > 0)
         {
             let r = if cfg!(target_os = "macos") {
@@ -220,6 +242,14 @@ impl Tray {
     pub fn refresh_theme(&self) {
         let v = *self.view.lock().unwrap_or_else(|p| p.into_inner());
         self.apply(&v, &v, true);
+    }
+
+    /// Re-picks the icon only if the bar brightness differs from the one of the current glyph.
+    pub fn refresh_theme_if_changed(&self) {
+        let light = bar_light_now(self.icon.app_handle());
+        if *self.bar_light.lock().unwrap_or_else(|p| p.into_inner()) != light {
+            self.refresh_theme();
+        }
     }
 }
 

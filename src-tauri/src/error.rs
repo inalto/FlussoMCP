@@ -5,6 +5,7 @@
 //! `src/lib/api/types.ts`), but its `From` conversions produce **Italian** messages for the
 //! UI, keeping the stable machine `code` of the core/backends untouched.
 
+use flusso_core::models::{ConnectionTestResult, ServerInfo, ServerStatus};
 use flusso_core::{BackendError, CoreError, ErrorPayload};
 use serde::Serialize;
 
@@ -223,9 +224,85 @@ pub fn backend_message(e: &BackendError) -> String {
     }
 }
 
+/// Rebuilds a backend error from its code and its English `Display` text (the form the engine
+/// puts in data fields such as [`ConnectionTestResult::message`]).
+fn backend_error_from_display(code: &str, text: &str) -> Option<BackendError> {
+    let make: fn(String) -> BackendError = match code {
+        "auth_failed" => BackendError::AuthFailed,
+        "not_found" => BackendError::NotFound,
+        "permission_denied" => BackendError::PermissionDenied,
+        "read_only" => BackendError::ReadOnly,
+        "path_escapes_root" => BackendError::PathEscapesRoot,
+        "already_exists" => BackendError::AlreadyExists,
+        "timeout" => BackendError::Timeout,
+        "network" => BackendError::Network,
+        "invalid_input" => BackendError::InvalidInput,
+        "too_large" => BackendError::TooLarge,
+        "unsupported" => BackendError::Unsupported,
+        "protocol" => BackendError::Protocol,
+        "secret" => BackendError::Secret,
+        "other" => BackendError::Other,
+        _ => return None,
+    };
+    let prefix = make(String::new()).to_string();
+    Some(make(text.strip_prefix(prefix.as_str()).unwrap_or(text).to_owned()))
+}
+
+/// Italian message of a failed connection test (successful ones are written in Italian by the
+/// backends already).
+pub fn localize_test(mut r: ConnectionTestResult) -> ConnectionTestResult {
+    if !r.ok
+        && let Some(e) = r.error_code.as_deref().and_then(|c| backend_error_from_display(c, &r.message))
+    {
+        r.message = backend_message(&e);
+    }
+    r
+}
+
+/// Italian text for [`ServerStatus::error`] (an English `CoreError` display from the engine).
+pub fn localize_status(mut s: ServerStatus) -> ServerStatus {
+    if let Some(err) = s.error.take() {
+        let detail =
+            ["conflict: ", "I/O error: ", "invalid input: "].iter().find_map(|p| err.strip_prefix(p)).unwrap_or(&err);
+        s.error = Some(translate_detail(detail).unwrap_or_else(|| format!("Il server MCP non è partito: {detail}")));
+    }
+    s
+}
+
+pub fn localize_info(mut i: ServerInfo) -> ServerInfo {
+    i.status = localize_status(i.status);
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_fields_are_localized() {
+        let s = ServerStatus {
+            state: flusso_core::models::ServerState::Error,
+            paused: false,
+            host: "127.0.0.1".into(),
+            port: 7411,
+            url: String::new(),
+            error: Some(
+                "conflict: port 7411 is already in use by another program: choose a different port in Settings".into(),
+            ),
+            started_at: None,
+        };
+        let s = localize_status(s);
+        assert!(s.error.as_deref().unwrap().starts_with("La porta 7411"), "{:?}", s.error);
+
+        let r = ConnectionTestResult {
+            ok: false,
+            message: BackendError::AuthFailed("IMAP: wrong password".into()).to_string(),
+            latency_ms: None,
+            details: vec![],
+            error_code: Some("auth_failed".into()),
+        };
+        assert_eq!(localize_test(r).message, "Autenticazione non riuscita: IMAP: wrong password");
+    }
 
     #[test]
     fn serializes_like_error_payload() {

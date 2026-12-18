@@ -29,16 +29,17 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 
-pub use actions::INTERRUPTED_ERROR;
+pub use actions::{INTERRUPTED_ERROR, RESTORED_NOTE};
+pub(crate) use actions::{cancel_pending_of_key, void_unfinished_actions};
 pub use api_keys::{API_KEY_PREFIX, ApiKeyRecord, hash_api_key};
 pub use settings::{MAX_WAIT_SECONDS, keys as setting_keys};
 
 // Row-level helpers used by `config` (import runs inside one store transaction).
 pub(crate) use api_keys::insert_record as insert_api_key_record;
-pub(crate) use folders::{insert_category, insert_folder};
+pub(crate) use folders::{get_folder_conn, insert_category, insert_folder};
 pub(crate) use guidelines::insert_guideline;
-pub(crate) use mail::insert_account;
-pub(crate) use settings::validate as settings_validate;
+pub(crate) use mail::{get_conn as get_account_conn, insert_account};
+pub(crate) use settings::{read_settings as read_settings_conn, validate as settings_validate};
 pub(crate) use tools::{insert_rule, upsert_tool_settings};
 
 /// Writes every non-runtime setting (import).
@@ -92,7 +93,10 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // journal_mode returns a row; in-memory databases answer "memory".
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+        // FULL: every commit is on disk before the call returns. With NORMAL a power loss could
+        // roll an approved / executing action back to `pending` after its side effect already
+        // happened, and it could then be approved a second time. The write volume is tiny.
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
         migrate(&mut conn)?;
         seed(&mut conn)?;
         Ok(Self { inner: Arc::new(Inner { conn: Mutex::new(conn), path }) })
@@ -332,6 +336,8 @@ pub(crate) mod test_util {
 #[cfg(test)]
 pub(crate) mod test_inputs {
     use crate::models::{FolderInput, MailAccountInput};
+
+    pub use super::actions::tests::new_action;
 
     pub fn mail_input(name: &str) -> MailAccountInput {
         super::mail::tests::sample_input(name)

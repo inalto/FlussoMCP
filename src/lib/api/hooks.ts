@@ -210,8 +210,9 @@ const INVALIDATES: Partial<Record<CommandName, QueryKeyRoot[]>> = {
   tags_set_for_target: [qk.tags, qk.tools, qk.mailAccounts, qk.folders, qk.guidelines, ["guidelines-preview"]],
   api_key_create: [qk.apiKeys],
   api_key_update: [qk.apiKeys, ["guidelines-preview"]],
-  api_key_revoke: [qk.apiKeys],
-  api_key_delete: [qk.apiKeys, qk.autoRules],
+  // Revoking or deleting a key cancels its pending actions.
+  api_key_revoke: [qk.apiKeys, qk.actions, qk.actionCounts],
+  api_key_delete: [qk.apiKeys, qk.autoRules, qk.actions, qk.actionCounts],
   server_restart: [qk.serverInfo],
   settings_update: [qk.settings, qk.serverInfo],
   config_import_apply: [

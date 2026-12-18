@@ -8,7 +8,8 @@ import { openExternal } from "@/lib/clipboard";
 import type { ConnectionTestResult, MailAccount, MailAccountInput, MailSecurity } from "@/lib/api/types";
 import { Button, ConfirmDialog, Dialog, FormField, Input, Select, Switch, TagPicker, Textarea, toast } from "@/components/ui";
 import { mailMessages } from "./messages";
-import { IMAP_PORTS, MAIL_PRESETS, SMTP_PORTS, detectPreset, presetById, type MailPreset, type PresetId } from "./presets";
+import { IMAP_PORTS, MAIL_PRESETS, SMTP_PORTS, detectPreset, oauthOnlyHost, presetById, type MailPreset, type PresetId } from "./presets";
+import { splitResult, type TestLine } from "./testResult";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -216,9 +217,11 @@ export function AccountDialog({ open, onOpenChange, account, initialPreset, onSa
     if (!isEdit && !form.password) e.password = lt("v.password");
     if (!form.imapHost.trim()) e.imapHost = lt("v.host");
     else if (!validHost(form.imapHost)) e.imapHost = lt("v.hostBad");
+    else if (oauthOnlyHost(form.imapHost)) e.imapHost = lt("v.hostOauth");
     if (!validPort(form.imapPort)) e.imapPort = lt("v.port");
     if (!form.smtpHost.trim()) e.smtpHost = lt("v.host");
     else if (!validHost(form.smtpHost)) e.smtpHost = lt("v.hostBad");
+    else if (oauthOnlyHost(form.smtpHost)) e.smtpHost = lt("v.hostOauth");
     if (!validPort(form.smtpPort)) e.smtpPort = lt("v.port");
     return e;
   }, [accounts, account?.id, form, isEdit, lt]);
@@ -230,7 +233,8 @@ export function AccountDialog({ open, onOpenChange, account, initialPreset, onSa
   const testKey = JSON.stringify([form.email, form.username, form.password, form.imapHost, form.imapPort, form.imapSec, form.smtpHost, form.smtpPort, form.smtpSec]);
   const hostsOk = !errors.email && !errors.imapHost && !errors.imapPort && !errors.smtpHost && !errors.smtpPort;
   const canTest = hostsOk && (!!form.password || (isEdit && !!account?.secret_ref));
-  const testHint = !canTest ? (hostsOk ? lt("test.needPassword") : lt("test.needHosts")) : null;
+  const oauthOnly = oauthOnlyHost(form.imapHost) || oauthOnlyHost(form.smtpHost);
+  const testHint = !canTest ? (hostsOk ? lt("test.needPassword") : oauthOnly ? lt("v.hostOauth") : lt("test.needHosts")) : null;
 
   const runTest = async () => {
     const seq = ++testSeq.current;
@@ -607,28 +611,7 @@ type TestState =
   | { status: "done"; result: ConnectionTestResult; key: string }
   | { status: "error"; message: string; key: string };
 
-interface Line {
-  state: "ok" | "fail" | "skipped";
-  text: string;
-}
-
-/** Splits a combined test result into a line for IMAP and one for SMTP. */
-export function splitResult(r: ConnectionTestResult, canSend: boolean): { imap: Line; smtp: Line } {
-  const find = (re: RegExp) => r.details.find((d) => re.test(d));
-  const imapDetail = find(/^imap/i);
-  const smtpDetail = find(/^smtp/i);
-  if (r.ok) {
-    return {
-      imap: { state: "ok", text: imapDetail ?? r.message },
-      smtp: canSend ? { state: "ok", text: smtpDetail ?? r.message } : { state: "skipped", text: "" },
-    };
-  }
-  const msg = r.message;
-  if (/smtp/i.test(msg) && !/imap/i.test(msg)) {
-    return { imap: { state: imapDetail ? "ok" : "skipped", text: imapDetail ?? "" }, smtp: { state: "fail", text: msg } };
-  }
-  return { imap: { state: "fail", text: msg }, smtp: { state: "skipped", text: "" } };
-}
+type Line = TestLine;
 
 interface TestPanelProps {
   state: TestState;

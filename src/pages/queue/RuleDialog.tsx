@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { Repeat, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Repeat, ShieldCheck } from "lucide-react";
 import { useT } from "@/i18n";
 import { toolMeta } from "@/lib/tools";
+import { ruleRiskKey, ruleScopeKey } from "@/lib/rules";
 import type { Action } from "@/lib/api/types";
 import { Button, Checkbox, Dialog, FormField, Input } from "@/components/ui";
 
@@ -33,6 +34,7 @@ export function RuleDialog({ action, open, onOpenChange, onConfirm }: RuleDialog
   const hasKey = !!action?.api_key_id;
   const hasResource = !!action?.resource_id;
   const resourceKindLabel = action?.resource_kind === "folder" ? t("rule.resource.folder") : t("rule.resource.mail_account");
+  const riskKey = action ? ruleRiskKey(action.tool) : null;
 
   const sentence = useMemo(() => {
     if (!action) return "";
@@ -69,8 +71,8 @@ export function RuleDialog({ action, open, onOpenChange, onConfirm }: RuleDialog
           <Button variant="secondary" onClick={() => onOpenChange(false)}>
             {t("common.cancel")}
           </Button>
-          <Button variant="primary" loading={busy} icon={<ShieldCheck />} onClick={() => void submit()}>
-            {t("rule.confirm")}
+          <Button variant={riskKey ? "danger" : "primary"} loading={busy} icon={riskKey ? <AlertTriangle /> : <ShieldCheck />} onClick={() => void submit()}>
+            {riskKey ? t("rule.confirmRisky") : t("rule.confirm")}
           </Button>
         </>
       }
@@ -99,8 +101,19 @@ export function RuleDialog({ action, open, onOpenChange, onConfirm }: RuleDialog
 
           <div className="rounded-lg border border-pending-border bg-pending-soft px-3.5 py-3 text-base text-pending-fg">
             <p className="font-medium">{sentence}</p>
-            <p className="mt-1 text-sm opacity-90">{t("rule.alsoThis")}</p>
+            <p className="mt-1.5 text-sm">{t("rule.anyArgs", { scope: t(ruleScopeKey(action.tool)) })}</p>
+            <p className="mt-1.5 text-sm opacity-90">{t("rule.alsoThis")}</p>
           </div>
+
+          {riskKey ? (
+            <div role="alert" className="flex gap-2.5 rounded-lg border border-danger/40 bg-danger-soft px-3.5 py-3 text-danger-fg">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <div className="min-w-0">
+                <p className="text-base font-semibold">{t("rule.riskTitle")}</p>
+                <p className="mt-0.5 text-sm">{t(riskKey)}</p>
+              </div>
+            </div>
+          ) : null}
 
           <FormField label={t("rule.note")} htmlFor="rule-note" hint={t("rule.noteHint")}>
             <Input id="rule-note" value={note} onChange={(e) => setNote(e.target.value)} placeholder={t("rule.notePlaceholder")} />

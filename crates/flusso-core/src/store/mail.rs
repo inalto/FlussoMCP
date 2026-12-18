@@ -79,7 +79,7 @@ pub(crate) fn insert_account(c: &Connection, a: &MailAccount) -> Result<()> {
     Ok(())
 }
 
-fn get_conn(c: &Connection, id: &str) -> Result<MailAccount> {
+pub(crate) fn get_conn(c: &Connection, id: &str) -> Result<MailAccount> {
     let mut a = c
         .query_row(&format!("SELECT {COLS} FROM mail_accounts WHERE id = ?1"), [id], row_to_account)
         .optional()?

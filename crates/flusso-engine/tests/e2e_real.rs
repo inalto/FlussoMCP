@@ -12,7 +12,8 @@ use std::sync::Arc;
 use flusso_core::models::{
     ActionFilter, ActivityFilter, ApiKeyInput, ApiKeyScopes, AutoRuleInput, CATEGORY_DOCUMENTS_ID,
     CATEGORY_PROJECTS_ID, FolderAccess, FolderConfig, FolderInput, GdriveConfig, GuidelineInput, GuidelineScope,
-    LocalConfig, MailAccountInput, MailSecurity, ResourceKind, SettingsPatch, TAG_FILE_ID, TagInput, WebdavConfig,
+    LocalConfig, MailAccountInput, MailSecurity, ResourceKind, RuleFromAction, SettingsPatch, TAG_FILE_ID, TagInput,
+    WebdavConfig,
 };
 use flusso_core::{DataPaths, EventBus, SecretVault, Store, config};
 use flusso_engine::Engine;
@@ -209,6 +210,17 @@ async fn real_stack_over_http() {
     let folder_test = engine.test_folder(&folder, None).await;
     assert!(folder_test.ok, "{folder_test:?}");
 
+    // "approve and always allow": the rule plus the action as it ended up
+    let mk2 = c.call("files_mkdir", json!({"folder": "Lavoro", "path": "da-regola"})).await;
+    assert_eq!(mk2["structuredContent"]["status"], "pending", "{mk2}");
+    let mk2_id = mk2["structuredContent"]["action_id"].as_str().unwrap().to_owned();
+    let ruled = engine
+        .create_rule_from_action(&mk2_id, &RuleFromAction { same_key: true, same_resource: true, note: None })
+        .await
+        .unwrap();
+    assert_eq!(ruled.action.status, flusso_core::models::ActionStatus::Done, "{:?}", ruled.action.error);
+    assert!(root.path().join("da-regola").is_dir());
+
     if let Ok(dump) = std::env::var("FLUSSO_CONTRACT_DUMP") {
         // A relative path is taken from the workspace root (cargo runs tests in the crate dir).
         let dump = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(dump);
@@ -217,6 +229,7 @@ async fn real_stack_over_http() {
         let mut samples = samples;
         samples["MailAccount"] = serde_json::to_value(account).unwrap();
         samples["ConnectionTestResult"] = serde_json::to_value(folder_test).unwrap();
+        samples["RuleFromActionResult"] = serde_json::to_value(&ruled).unwrap();
         std::fs::write(&dump, serde_json::to_string_pretty(&samples).unwrap()).unwrap();
     }
 

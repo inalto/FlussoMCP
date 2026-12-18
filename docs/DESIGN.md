@@ -44,7 +44,7 @@ Dipendenze tra crate: `mail`, `files`, `engine`, `bridge` dipendono **solo** da 
 
 Id: stringhe UUID v7 (ordinabili). Date: testo RFC 3339 UTC. JSON: colonne TEXT.
 
-- `settings(key PK, value JSON)` — `server.port` (7411), `server.bind_lan` (false), `server.paused` (false), `approval.wait_seconds` (30, max 120), `approval.expire_hours` (24), `approval.auto_all_until` (null | RFC3339 | `"forever"`), `ui.theme` (`system|light|dark`), `ui.language` (`it|en`), `backup.auto` (true), `backup.keep` (7), `app.close_to_tray` (true), `notifications.enabled` (true).
+- `settings(key PK, value JSON)` — `server.port` (7411), `server.bind_lan` (false), `server.paused` (false), `approval.wait_seconds` (30, max 45: the engine never holds a call longer than that), `approval.expire_hours` (24), `approval.auto_all_until` (null | RFC3339 | `"forever"`), `ui.theme` (`system|light|dark`), `ui.language` (`it|en`), `backup.auto` (true), `backup.keep` (7), `app.close_to_tray` (true), `notifications.enabled` (true).
 - `tags(id, name UNIQUE, color, description, builtin)` — predefiniti: `email`, `file`, `sistema`.
 - `taggings(tag_id, target_kind, target_id, PK tutte e tre)` — `target_kind` ∈ `tool | mail_account | folder | guideline`. Per i tool `target_id` è il nome del tool.
 - `mail_accounts(id, name, email, display_name, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, secret_ref, signature, can_send, enabled, last_check_at, last_check_ok, last_check_error, created_at, updated_at)` — security ∈ `tls | starttls | none`.
@@ -108,9 +108,10 @@ Per una chiamata a un tool X, nell'ordine:
 1. server in pausa → errore; tool disabilitato o `block` → errore; chiave senza `allow_execute` → errore; risorsa fuori scope o cartella in sola lettura → errore.
 2. si valida l'input e si costruisce `summary` + `preview` (email resa, diff del file, operazione).
 3. decisione automatica se: chiave `AutoApprove`; oppure (chiave non `AlwaysAsk`) e una tra: `approval.auto_all_until` attiva, tool con `approval = auto`, una `auto_rule` abilitata che combacia. In quel caso l'azione viene comunque salvata (`decided_by` = `auto`/`rule:<id>`/`key`) ed eseguita subito.
-4. altrimenti l'azione è `pending`: evento alla UI, notifica, e la chiamata **attende** fino a `approval.wait_seconds`. Se l'utente decide in tempo, la risposta contiene l'esito. Altrimenti la risposta dice `pending` con l'`action_id` e spiega di usare `flusso_action_status`.
+4. altrimenti l'azione è `pending`: evento alla UI, notifica, e la chiamata **attende** fino a `approval.wait_seconds` (al massimo 45 s per chiamata, sotto il timeout di 60 s dei client MCP più comuni). Se l'utente decide in tempo, la risposta contiene l'esito. Altrimenti la risposta dice `pending` con l'`action_id` e spiega di usare `flusso_action_status`.
 5. approvazione → `executing` → `done`/`failed` con risultato. Rifiuto → `rejected`, la nota dell'utente torna all'IA. L'utente può **modificare gli argomenti prima di approvare** (si conserva `original_args`, si rivalida e si rigenera l'anteprima; la risposta all'IA dice che sono stati modificati).
 6. le azioni `pending` oltre `expires_at` diventano `expired`. Al riavvio, eventuali `executing` rimaste diventano `failed` ("interrotta").
+7. prima di eseguire un'azione approvata si ricontrolla che la chiave esista, non sia revocata o scaduta, possa ancora usare lo strumento e la risorsa, e che lo stato mostrato nell'anteprima sia ancora vero (file da creare ancora assente, file da sovrascrivere non modificato, cestino invece di eliminazione definitiva, tipo file/cartella invariato). Altrimenti l'azione fallisce senza effetti e va richiesta di nuovo. Revocare o eliminare una chiave annulla le sue azioni in attesa; ripristinare un backup annulla le azioni non concluse al momento del backup.
 
 Un'azione non può mai essere eseguita due volte: il passaggio `pending → approved` è una UPDATE condizionata sullo stato.
 
@@ -138,7 +139,7 @@ Un'azione non può mai essere eseguita due volte: il passaggio `pending → appr
 ## 8. Configurazione: export, import, backup
 
 - **Export**: file JSON `*.flusso.json` con `format_version`, impostazioni, tag, account, categorie, cartelle, chiavi API (hash), policy dei tool, regole, linee guida. I segreti sono esclusi; con una passphrase si includono cifrati (Argon2id → XChaCha20-Poly1305).
-- **Import**: anteprima (quanti elementi per tipo, conflitti) e poi modalità `merge` (aggiunge/aggiorna per id) o `replace` (sostituisce la configurazione; la storia di azioni e attività resta). Transazione unica.
+- **Import**: anteprima (quanti elementi per tipo, conflitti, avvisi di sicurezza) e poi modalità `merge` (aggiunge/aggiorna per id) o `replace` (sostituisce la configurazione; la storia di azioni e attività resta). Transazione unica. Un file importato non può indebolire la sicurezza da solo: `server.bind_lan` non viene mai importato, le chiavi API arrivano senza approvazione automatica e non sostituiscono chiavi esistenti diverse, la password salvata di un account o di una cartella il cui server cambia viene scartata; regole automatiche, politiche `auto` e chiavi con azioni esecutive sono elencate negli avvisi.
 - **Backup**: copia consistente del DB con `VACUUM INTO` in `<dati>/backups/flusso-YYYYMMDD-HHMMSS.db`; automatico una volta al giorno all'avvio, conserva gli ultimi `backup.keep`. Ripristino da elenco (richiede riavvio dell'app).
 
 ## 9. Interfaccia

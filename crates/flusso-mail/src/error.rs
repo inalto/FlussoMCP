@@ -119,6 +119,45 @@ pub fn map_smtp(e: &lettre::transport::smtp::Error) -> BackendError {
     BackendError::Network(format!("SMTP: {text}"))
 }
 
+/// Note added to send failures whose outcome cannot be known.
+pub const DELIVERY_UNKNOWN_NOTE: &str = "the connection failed without a reply from the SMTP server, so the \
+    message may or may not have been delivered: check the Sent folder or ask the recipient before sending it again";
+
+/// Whether the error proves that nothing was handed to the server (refused / unreachable host).
+fn never_connected(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind as K;
+            if matches!(
+                io.kind(),
+                K::ConnectionRefused | K::AddrNotAvailable | K::NotFound | K::HostUnreachable | K::NetworkUnreachable
+            ) {
+                return true;
+            }
+        }
+        cur = err.source();
+    }
+    false
+}
+
+/// Maps the error of an SMTP delivery. Only a reply with a status code (4xx / 5xx) is a
+/// definitive failure: a timeout or a dropped connection may come after the server already
+/// accepted the message (e.g. while waiting for the answer to the final `.` of DATA), so those
+/// say that the outcome is unknown, to avoid a duplicate send.
+pub fn map_smtp_send(e: &lettre::transport::smtp::Error) -> BackendError {
+    let mapped = map_smtp(e);
+    let ambiguous = e.status().is_none() && !e.is_tls() && !e.is_client() && !never_connected(e);
+    if !ambiguous {
+        return mapped;
+    }
+    match mapped {
+        BackendError::Timeout(m) => BackendError::Timeout(format!("{m}; {DELIVERY_UNKNOWN_NOTE}")),
+        BackendError::Network(m) => BackendError::Network(format!("{m}; {DELIVERY_UNKNOWN_NOTE}")),
+        other => other,
+    }
+}
+
 /// Prefixes the message of an error with the protocol it came from, keeping its kind.
 pub fn with_context(e: BackendError, ctx: &str) -> BackendError {
     let f = |m: String| format!("{ctx}: {m}");

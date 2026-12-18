@@ -238,29 +238,66 @@ pub fn attachment_bytes<'a>(msg: &'a Message<'_>, part_index: usize) -> Option<&
     msg.parts.get(part_index).map(|p| p.contents())
 }
 
+/// Kind of a BODYSTRUCTURE leaf, for [`part_is_attachment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    /// `message/rfc822` (an attached e-mail).
+    Message,
+    Text,
+    Basic,
+}
+
+/// Whether one body part counts as an attachment: an explicit `attachment` disposition, an
+/// attached message unless it is inline, or a non-text non-image part without disposition.
+/// Signature parts of S/MIME and PGP signed mail are not attachments.
+pub fn part_is_attachment(kind: PartKind, ty: &str, subtype: &str, disposition: Option<&str>) -> bool {
+    if disposition.is_some_and(|d| d.eq_ignore_ascii_case("attachment")) {
+        return true;
+    }
+    match kind {
+        PartKind::Message => !disposition.is_some_and(|d| d.eq_ignore_ascii_case("inline")),
+        PartKind::Text => false,
+        PartKind::Basic => {
+            let t = ty.to_ascii_lowercase();
+            let sub = subtype.to_ascii_lowercase();
+            let signature =
+                t == "application" && matches!(sub.as_str(), "pkcs7-signature" | "x-pkcs7-signature" | "pgp-signature");
+            disposition.is_none() && t != "image" && t != "text" && !signature
+        }
+    }
+}
+
 /// Whether an IMAP BODYSTRUCTURE contains a real attachment.
 pub fn bodystructure_has_attachment(bs: &async_imap::imap_proto::BodyStructure<'_>) -> bool {
     use async_imap::imap_proto::BodyStructure as B;
-    let is_attachment = |common: &async_imap::imap_proto::BodyContentCommon<'_>| {
-        common.disposition.as_ref().is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
+    let check = |kind: PartKind, common: &async_imap::imap_proto::BodyContentCommon<'_>| {
+        part_is_attachment(kind, &common.ty.ty, &common.ty.subtype, common.disposition.as_ref().map(|d| d.ty.as_ref()))
     };
     match bs {
         B::Multipart { bodies, .. } => bodies.iter().any(bodystructure_has_attachment),
-        B::Message { common, .. } => is_attachment(common),
-        B::Text { common, .. } => is_attachment(common),
-        B::Basic { common, .. } => {
-            is_attachment(common)
-                || (common.disposition.is_none() && {
-                    let t = common.ty.ty.to_ascii_lowercase();
-                    t != "image" && t != "text"
-                })
-        }
+        B::Message { common, .. } => check(PartKind::Message, common),
+        B::Text { common, .. } => check(PartKind::Text, common),
+        B::Basic { common, .. } => check(PartKind::Basic, common),
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_detection_ignores_signatures_and_counts_attached_messages() {
+        assert!(part_is_attachment(PartKind::Basic, "application", "pdf", None));
+        assert!(!part_is_attachment(PartKind::Basic, "application", "pkcs7-signature", None));
+        assert!(!part_is_attachment(PartKind::Basic, "APPLICATION", "x-pkcs7-signature", None));
+        assert!(!part_is_attachment(PartKind::Basic, "application", "pgp-signature", None));
+        assert!(part_is_attachment(PartKind::Basic, "application", "pgp-signature", Some("attachment")));
+        assert!(!part_is_attachment(PartKind::Basic, "image", "png", None));
+        assert!(part_is_attachment(PartKind::Message, "message", "rfc822", None));
+        assert!(!part_is_attachment(PartKind::Message, "message", "rfc822", Some("inline")));
+        assert!(!part_is_attachment(PartKind::Text, "text", "plain", None));
+        assert!(part_is_attachment(PartKind::Text, "text", "csv", Some("ATTACHMENT")));
+    }
 
     pub const SAMPLE: &str = "From: =?UTF-8?Q?Mario_Rossi?= <mario@example.com>\r\n\
 To: Alice <alice@example.org>, bob@example.org\r\n\
@@ -353,6 +390,19 @@ JVBERi0xLjQK\r\n\
         assert_eq!(s.subject, "Hello");
         assert_eq!(s.uid, 42);
         assert!(s.seen);
+    }
+
+    #[test]
+    fn decodes_multibyte_charsets() {
+        // "你好" in GB2312, as an encoded-word subject and as the body.
+        let mut raw =
+            b"From: a@b.c\r\nSubject: =?gb2312?B?xOO6ww==?=\r\nContent-Type: text/plain; charset=gb2312\r\n\r\n"
+                .to_vec();
+        raw.extend_from_slice(&[0xC4, 0xE3, 0xBA, 0xC3]);
+        let msg = parse_raw(&raw).unwrap();
+        let m = full_message(&msg, &meta(), &ReadMailOptions::default());
+        assert_eq!(m.summary.subject, "你好");
+        assert_eq!(m.body_text.as_deref().map(str::trim), Some("你好"));
     }
 
     #[test]

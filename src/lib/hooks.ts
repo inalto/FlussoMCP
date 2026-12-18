@@ -108,9 +108,21 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   return false;
 }
 
-/** True when a modal (dialog, alert dialog, palette) is open: page shortcuts pause. */
-export function isModalOpen(): boolean {
-  return !!document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]');
+/**
+ * Open overlays that own the keyboard: dialogs, alert dialogs, the palette, and also open Select
+ * listboxes and dropdown menus, whose typeahead lets plain letters through to the window.
+ * (The queue list itself is a listbox too, but without `data-state`.)
+ */
+export const OPEN_OVERLAY_SELECTOR = ["dialog", "alertdialog", "listbox", "menu"].map((r) => `[role="${r}"][data-state="open"]`).join(", ");
+
+/** True when a modal or popup (dialog, palette, open select or menu) is open: page shortcuts pause. */
+export function isModalOpen(root: Pick<ParentNode, "querySelector"> = document): boolean {
+  return !!root.querySelector(OPEN_OVERLAY_SELECTOR);
+}
+
+/** True when the key event comes from inside a dialog, listbox popup or menu (open or closing). */
+function isInsideOverlay(target: EventTarget | null): boolean {
+  return target instanceof Element && !!target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [data-radix-popper-content-wrapper]');
 }
 
 export interface HotkeyOptions {
@@ -138,7 +150,7 @@ export function useHotkey(combo: string | string[], handler: (e: KeyboardEvent) 
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       if (!allowInInputs && isTypingTarget(e.target)) return;
-      if (!allowInModals && isModalOpen()) return;
+      if (!allowInModals && (isModalOpen() || isInsideOverlay(e.target))) return;
       if (parsed.some((p) => matches(p, e))) {
         e.preventDefault();
         ref.current(e);

@@ -43,13 +43,22 @@ export function Snippets({ apiKey, onHideKey, hasActiveKeys, onNewKey }: Snippet
       desktop: JSON.stringify({ mcpServers: { flusso: { command: bridge, args: ["--url", baseUrl], env: { FLUSSO_API_KEY: key } } } }, null, 2),
       code: `claude mcp add --transport http flusso "${baseUrl}" --header "Authorization: Bearer ${key}"`,
       cursor: JSON.stringify({ mcpServers: { flusso: { url: baseUrl, headers: { Authorization: `Bearer ${key}` } } } }, null, 2),
-      http: [
-        `curl -X POST "${baseUrl}" \\`,
-        `  -H "Authorization: Bearer ${key}" \\`,
-        `  -H "Content-Type: application/json" \\`,
-        `  -H "Accept: application/json, text/event-stream" \\`,
-        `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
-      ].join("\n"),
+      // On Windows `curl` in PowerShell is Invoke-WebRequest, and cmd.exe has neither "\\"
+      // line continuations nor single quotes: give a PowerShell command instead.
+      http: isWindows
+        ? [
+            `Invoke-RestMethod -Method Post -Uri "${baseUrl}" \``,
+            `  -Headers @{ Authorization = "Bearer ${key}"; Accept = "application/json, text/event-stream" } \``,
+            `  -ContentType "application/json" \``,
+            `  -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+          ].join("\n")
+        : [
+            `curl -X POST "${baseUrl}" \\`,
+            `  -H "Authorization: Bearer ${key}" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -H "Accept: application/json, text/event-stream" \\`,
+            `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+          ].join("\n"),
     } satisfies Record<Client, string>;
   }, [info.data?.bridge_path, baseUrl, key]);
 
@@ -60,7 +69,7 @@ export function Snippets({ apiKey, onHideKey, hasActiveKeys, onNewKey }: Snippet
     desktop: lt("snip.tab.desktop"),
     code: lt("snip.tab.code"),
     cursor: lt("snip.tab.cursor"),
-    http: lt("snip.tab.http"),
+    http: isWindows ? lt("snip.tab.httpPs") : lt("snip.tab.http"),
   };
 
   return (
@@ -142,7 +151,7 @@ export function Snippets({ apiKey, onHideKey, hasActiveKeys, onNewKey }: Snippet
             </TabsContent>
             <TabsContent value="http" className="flex flex-col gap-3 pt-4 outline-none">
               <Hint where={lt("snip.http.where")} why={lt("snip.http.why")} />
-              <CodeBlock code={snippets.http} label="curl" maxHeight={300} />
+              <CodeBlock code={snippets.http} label={isWindows ? "PowerShell" : "curl"} maxHeight={300} />
             </TabsContent>
           </Tabs>
         )}

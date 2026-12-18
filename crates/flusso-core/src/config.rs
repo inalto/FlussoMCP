@@ -19,6 +19,14 @@
 //! auto-approve), and `secret_ref`s pointing to secrets that do not exist are cleared, so
 //! the UI shows "password missing".
 //!
+//! A bundle is untrusted input (it may come from someone else), so the import never weakens
+//! security on its own: `server.bind_lan` is never imported (the current value stays), API
+//! keys never arrive with `auto_approve` (they get `inherit`) and never replace an existing
+//! key that has a different id or hash, and an account / folder whose server changes loses
+//! its stored password (it would otherwise be sent to the new server). Everything that lets
+//! actions run without asking (auto rules, `auto` tool policies, keys allowed to execute) is
+//! listed in the preview warnings.
+//!
 //! # Backup and restore
 //! [`backup_now`] writes a consistent copy with `VACUUM INTO` to
 //! `<data>/backups/flusso-YYYYMMDD-HHMMSS.db` (UTC) and keeps the newest `keep` of them.
@@ -396,7 +404,11 @@ pub fn preview_import(store: &Store, bundle: &ConfigBundle) -> Result<ImportPrev
         counts: bundle_counts(bundle),
         conflicts,
         has_secrets: bundle.secrets.is_some(),
-        warnings: bundle_warnings(bundle),
+        warnings: {
+            let mut w = store.with_conn(|c| plan_import(c, bundle))?.warnings;
+            w.extend(bundle_warnings(bundle));
+            w
+        },
     })
 }
 
@@ -406,16 +418,122 @@ fn bundle_warnings(bundle: &ConfigBundle) -> Vec<String> {
         if let FolderConfig::Local(c) = &f.config
             && !Path::new(&c.path).is_dir()
         {
-            w.push(format!("Folder '{}': path {} does not exist on this computer", f.name, c.path));
+            w.push(format!("Cartella «{}»: il percorso {} non esiste su questo computer", f.name, c.path));
         }
     }
     let cat_ids: HashSet<&str> = bundle.categories.iter().map(|c| c.id.as_str()).collect();
     for f in &bundle.folders {
         if !cat_ids.contains(f.category_id.as_str()) {
-            w.push(format!("Folder '{}' refers to a category missing from the file", f.name));
+            w.push(format!("La cartella «{}» usa una categoria che non è nel file", f.name));
         }
     }
     w
+}
+
+/// What the import changes from the current state, for the security warnings.
+struct ImportPlan {
+    /// Ids of bundle keys that are skipped (they would replace another key).
+    skipped_keys: HashSet<String>,
+    /// Secret refs dropped because the account / folder now points to another server.
+    dropped_secrets: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn rule_scope_label(r: &AutoRule) -> String {
+    let who = if r.api_key_id.is_some() { "da una chiave precisa" } else { "da qualunque chiave" };
+    let what = if r.resource_id.is_some() { "su una risorsa precisa" } else { "su qualunque risorsa" };
+    format!("{who}, {what}")
+}
+
+/// Security review of a bundle against the current store (preview and apply use the same).
+fn plan_import(conn: &rusqlite::Connection, bundle: &ConfigBundle) -> Result<ImportPlan> {
+    let mut warnings = Vec::new();
+    let current = crate::store::read_settings_conn(conn)?;
+    if bundle.settings.server.bind_lan && !current.server.bind_lan {
+        warnings.push(
+            "ATTENZIONE: il file chiede di rendere il server MCP raggiungibile dalla rete locale (LAN). \
+             Questa impostazione non viene importata: attivala a mano in Impostazioni solo se ti serve."
+                .to_owned(),
+        );
+    }
+
+    let existing: Vec<(String, String)> = {
+        let mut st = conn.prepare("SELECT id, hash FROM api_keys")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut skipped_keys = HashSet::new();
+    for k in &bundle.api_keys {
+        let same_id_other_hash = existing.iter().any(|(id, h)| *id == k.key.id && *h != k.hash);
+        let same_hash_other_id = existing.iter().any(|(id, h)| *h == k.hash && *id != k.key.id);
+        if same_id_other_hash || same_hash_other_id {
+            skipped_keys.insert(k.key.id.clone());
+            warnings
+                .push(format!("Chiave API «{}» non importata: sostituirebbe una chiave esistente diversa", k.key.name));
+            continue;
+        }
+        if k.key.scopes.approval == KeyApproval::AutoApprove {
+            warnings.push(format!(
+                "ATTENZIONE: la chiave API «{}» chiedeva l'approvazione automatica di tutto: viene importata \
+                 con la politica normale (le azioni chiederanno conferma)",
+                k.key.name
+            ));
+        }
+        if k.key.scopes.allow_execute && k.key.revoked_at.is_none() {
+            warnings.push(format!(
+                "ATTENZIONE: la chiave API «{}» può chiedere azioni esecutive (invio email, scrittura e \
+                 cancellazione di file). Chi conosce questa chiave può usarla: importala solo se l'hai creata tu",
+                k.key.name
+            ));
+        }
+    }
+
+    for t in &bundle.tool_settings {
+        if t.enabled && t.approval == ToolApproval::Auto {
+            warnings.push(format!(
+                "ATTENZIONE: lo strumento «{}» sarà eseguito senza chiedere conferma (politica «auto»)",
+                t.tool
+            ));
+        }
+    }
+    for r in bundle.auto_rules.iter().filter(|r| r.enabled) {
+        warnings.push(format!(
+            "ATTENZIONE: regola automatica: «{}» richiesto {} verrà approvato ed eseguito senza chiedere",
+            r.tool,
+            rule_scope_label(r)
+        ));
+    }
+
+    let mut dropped_secrets = Vec::new();
+    for a in &bundle.mail_accounts {
+        if let Ok(cur) = crate::store::get_account_conn(conn, &a.id) {
+            let moved = !cur.imap_host.trim().eq_ignore_ascii_case(a.imap_host.trim())
+                || !cur.smtp_host.trim().eq_ignore_ascii_case(a.smtp_host.trim())
+                || cur.username.trim() != a.username.trim();
+            if moved {
+                dropped_secrets.push(mail_secret_ref(&a.id));
+                warnings.push(format!(
+                    "Account «{}»: il server o l'utente cambiano, la password salvata non viene riusata \
+                     (andrà inserita di nuovo)",
+                    a.name
+                ));
+            }
+        }
+    }
+    for f in &bundle.folders {
+        let cur = crate::store::get_folder_conn(conn, &f.id).ok();
+        if let Some(cur) = cur
+            && cur.config != f.config
+            && !matches!(f.config, FolderConfig::Local(_))
+        {
+            dropped_secrets.push(folder_secret_ref(&f.id));
+            warnings.push(format!(
+                "Cartella «{}»: il server cambia, le credenziali salvate non vengono riusate (andranno inserite \
+                 di nuovo)",
+                f.name
+            ));
+        }
+    }
+    Ok(ImportPlan { skipped_keys, dropped_secrets, warnings })
 }
 
 /// Applies a bundle in one transaction (see module docs). With encrypted secrets in the
@@ -443,20 +561,25 @@ pub fn apply_import(
                     sealed.push((r, s));
                 }
             }
-            (Some(_), None) => warnings.push("Secrets not imported: the vault is not available".into()),
-            (None, _) => warnings.push("Secrets not imported: no passphrase given".into()),
+            (Some(_), None) => warnings.push("Password non importate: l'archivio dei segreti non è disponibile".into()),
+            (None, _) => warnings.push("Password non importate: nessuna passphrase indicata".into()),
         }
     }
 
-    let settings_ok = match crate::store::settings_validate(&bundle.settings) {
+    // Bundles from older versions may carry a longer wait than the engine honours (45 s).
+    let mut bundle_settings = bundle.settings.clone();
+    bundle_settings.approval.wait_seconds = bundle_settings.approval.wait_seconds.min(crate::store::MAX_WAIT_SECONDS);
+    let settings_ok = match crate::store::settings_validate(&bundle_settings) {
         Ok(()) => true,
         Err(e) => {
-            warnings.push(format!("Settings not imported: {e}"));
+            warnings.push(format!("Impostazioni non importate: {e}"));
             false
         }
     };
 
-    let counts = store.with_tx(|tx| {
+    let (counts, plan) = store.with_tx(|tx| {
+        // Reviewed against the state before any change (replace mode deletes first).
+        let plan = plan_import(tx, bundle)?;
         let mut counts = ImportCounts::default();
         if mode == ImportMode::Replace {
             tx.execute_batch(
@@ -479,7 +602,7 @@ pub fn apply_import(
                         "UPDATE tags SET color = ?2, description = ?3 WHERE id = ?1",
                         params![t.id, t.color, t.description],
                     )?;
-                    warnings.push(format!("Tag '{}' kept its current name (name already used)", t.name));
+                    warnings.push(format!("Il tag «{}» mantiene il nome attuale (nome già usato)", t.name));
                 } else {
                     tx.execute(
                         "UPDATE tags SET name = ?2, color = ?3, description = ?4 WHERE id = ?1",
@@ -559,6 +682,9 @@ pub fn apply_import(
         }
 
         for k in &bundle.api_keys {
+            if plan.skipped_keys.contains(&k.key.id) {
+                continue;
+            }
             let mut k = k.clone();
             for sel in [&mut k.key.scopes.tools, &mut k.key.scopes.mail_accounts, &mut k.key.scopes.folders] {
                 if let Some(ids) = sel.tag_ids_mut() {
@@ -567,7 +693,15 @@ pub fn apply_import(
                     }
                 }
             }
-            tx.execute("DELETE FROM api_keys WHERE id = ?1 OR hash = ?2", params![k.key.id, k.hash])?;
+            // An imported key never skips the approval queue on its own.
+            if k.key.scopes.approval == KeyApproval::AutoApprove {
+                k.key.scopes.approval = KeyApproval::Inherit;
+            }
+            // Same id and same hash only (checked by the plan): a key is never swapped for another.
+            tx.execute("DELETE FROM api_keys WHERE id = ?1 AND hash = ?2", params![k.key.id, k.hash])?;
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = ?1 OR hash = ?2)", params![k.key.id, k.hash], |r| r.get::<_, bool>(0))? {
+                continue;
+            }
             crate::store::insert_api_key_record(tx, &k)?;
             counts.api_keys += 1;
         }
@@ -612,7 +746,17 @@ pub fn apply_import(
         }
 
         if settings_ok {
-            crate::store::write_settings(tx, &bundle.settings)?;
+            // Never exposes the server on the network: the current LAN setting is kept.
+            let mut imported = bundle_settings.clone();
+            imported.server.bind_lan = crate::store::read_settings_conn(tx)?.server.bind_lan;
+            crate::store::write_settings(tx, &imported)?;
+        }
+
+        // A password must not follow an account / folder to a different server.
+        for r in &plan.dropped_secrets {
+            if !sealed.iter().any(|(s, _)| s == r) {
+                tx.execute("DELETE FROM secrets WHERE ref = ?1", [r])?;
+            }
         }
 
         for (r, s) in &sealed {
@@ -638,10 +782,11 @@ pub fn apply_import(
             [],
         )?;
         crate::store::reseed_builtin_tags(tx)?;
-        Ok(counts)
+        Ok((counts, plan))
     })?;
-
-    Ok(ImportReport { mode, counts, warnings })
+    let mut all = plan.warnings;
+    all.extend(warnings);
+    Ok(ImportReport { mode, counts, warnings: all })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -748,7 +893,17 @@ fn vacuum_into(conn: &rusqlite::Connection, target: &Path) -> Result<()> {
 pub fn backup_now(store: &Store, dir: &Path, keep: u32) -> Result<BackupInfo> {
     std::fs::create_dir_all(dir)?;
     let path = unique_path(dir, BACKUP_PREFIX, now());
-    store.with_conn(|c| vacuum_into(c, &path))?;
+    match store.path() {
+        // A separate connection: the copy does not hold the store's connection lock, so MCP
+        // calls and approvals keep working while a large database is copied (WAL readers do
+        // not block the writer).
+        Some(db) => {
+            let conn = rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(std::time::Duration::from_secs(30))?;
+            vacuum_into(&conn, &path)?;
+        }
+        None => store.with_conn(|c| vacuum_into(c, &path))?,
+    }
     rotate_backups(dir, keep)?;
     backup_info(&path).ok_or_else(|| CoreError::DataDir("backup file not found after writing".into()))
 }
@@ -839,6 +994,19 @@ pub fn apply_pending_restore(paths: &DataPaths) -> Result<Option<String>> {
         }
         let staged = db.with_extension("db.restoring");
         std::fs::copy(&backup, &staged)?;
+        // Actions that were pending when the backup was taken may have run since: they must not
+        // come back as approvable (an action is never executed twice).
+        {
+            let conn = rusqlite::Connection::open(&staged)?;
+            crate::store::void_unfinished_actions(&conn)?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        for ext in ["db.restoring-wal", "db.restoring-shm"] {
+            let p = db.with_extension(ext);
+            if p.exists() {
+                std::fs::remove_file(p)?;
+            }
+        }
         for ext in ["db-wal", "db-shm"] {
             let p = db.with_extension(ext);
             if p.exists() {
@@ -889,6 +1057,7 @@ pub fn activity_to_csv(entries: &[ActivityEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::hash_api_key;
     use crate::store::test_util::store;
 
     fn populated() -> (Store, SecretVault) {
@@ -1047,7 +1216,7 @@ mod tests {
         let b = export_config(&s, Some(&v), Some("long enough")).unwrap();
         let t = store();
         let r = apply_import(&t, None, &b, ImportMode::Merge, None).unwrap();
-        assert!(r.warnings.iter().any(|w| w.contains("no passphrase")));
+        assert!(r.warnings.iter().any(|w| w.contains("nessuna passphrase")));
         // tampered ciphertext is reported as wrong passphrase
         let mut bad = b.clone();
         if let Some(sec) = bad.secrets.as_mut() {
@@ -1067,6 +1236,87 @@ mod tests {
             apply_import(&t, Some(&tv), &hostile, ImportMode::Merge, Some("long enough")),
             Err(CoreError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn import_never_weakens_security_on_its_own() {
+        let (s, v) = populated();
+        let mut b = export_config(&s, Some(&v), None).unwrap();
+        let t = store();
+        let tv = SecretVault::with_key(t.clone(), [4u8; 32]).unwrap();
+        // the target already has its own key and an account with a stored password
+        let own = t
+            .create_api_key(&ApiKeyInput {
+                name: "Mia".into(),
+                scopes: Default::default(),
+                note: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let acc = b.mail_accounts[0].clone();
+        t.with_tx(|tx| crate::store::insert_account(tx, &acc)).unwrap();
+        tv.put(&mail_secret_ref(&acc.id), "secret-password").unwrap();
+        t.set_mail_account_secret_ref(&acc.id, Some(&mail_secret_ref(&acc.id))).unwrap();
+
+        // crafted bundle: LAN exposure, auto-approve key, a key reusing the local key's id
+        // with an attacker hash, a wildcard rule, an auto tool policy, an account moved to
+        // another server
+        b.settings.server.bind_lan = true;
+        b.api_keys[0].key.scopes.approval = KeyApproval::AutoApprove;
+        b.api_keys[0].key.scopes.allow_execute = true;
+        let mut swap = b.api_keys[0].clone();
+        swap.key.id = own.key.id.clone();
+        swap.key.name = "Swap".into();
+        swap.hash = hash_api_key("flusso_ATTACKERattackerATTACKERattacker1234");
+        b.api_keys.push(swap);
+        b.tool_settings.push(ToolSettings { tool: "files_delete".into(), enabled: true, approval: ToolApproval::Auto });
+        b.mail_accounts[0].imap_host = "imap.evil.example".into();
+
+        let p = preview_import(&t, &b).unwrap();
+        let all = p.warnings.join("\n");
+        for needle in [
+            "LAN",
+            "approvazione automatica",
+            "Swap",
+            "files_delete",
+            "regola automatica",
+            "files_write",
+            "password salvata",
+        ] {
+            assert!(all.contains(needle), "missing warning about {needle}: {all}");
+        }
+
+        let r = apply_import(&t, Some(&tv), &b, ImportMode::Merge, None).unwrap();
+        assert!(!r.warnings.is_empty());
+        assert!(!t.get_settings().unwrap().server.bind_lan, "LAN binding is never imported");
+        let keys = t.list_api_key_records().unwrap();
+        let local = keys.iter().find(|k| k.key.id == own.key.id).unwrap();
+        assert_eq!(local.hash, hash_api_key(&own.plaintext), "an existing key is never swapped");
+        assert!(keys.iter().all(|k| k.key.scopes.approval != KeyApproval::AutoApprove));
+        // the password does not follow the account to the new server
+        assert!(tv.get(&mail_secret_ref(&acc.id)).unwrap().is_none());
+        assert_eq!(t.get_mail_account(&acc.id).unwrap().secret_ref, None);
+    }
+
+    #[test]
+    fn restore_voids_actions_that_were_not_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let s = Store::open(paths.db_path()).unwrap();
+        let pending = s.insert_action(&crate::store::test_inputs::new_action("mail_send")).unwrap();
+        let b = backup_now(&s, &paths.backups_dir(), 3).unwrap();
+        // after the backup the action was approved and executed
+        assert!(s.approve_action(&pending.id, &DecidedBy::User, None).unwrap());
+        drop(s);
+        schedule_restore(&paths, &b.file_name).unwrap();
+        apply_pending_restore(&paths).unwrap();
+
+        let s = Store::open(paths.db_path()).unwrap();
+        let a = s.get_action(&pending.id).unwrap();
+        assert_eq!(a.status, ActionStatus::Cancelled, "it must not be approvable a second time");
+        assert_eq!(a.decision_note.as_deref(), Some(crate::store::RESTORED_NOTE));
+        assert!(!s.approve_action(&pending.id, &DecidedBy::User, None).unwrap());
     }
 
     #[test]

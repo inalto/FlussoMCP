@@ -1,6 +1,6 @@
 import type { MailSecurity } from "@/lib/api/types";
 
-export type PresetId = "gmail" | "outlook" | "icloud" | "yahoo" | "aruba" | "libero" | "fastmail" | "generic";
+export type PresetId = "gmail" | "icloud" | "yahoo" | "aruba" | "libero" | "fastmail" | "generic";
 
 export interface MailPreset {
   id: PresetId;
@@ -21,6 +21,8 @@ export interface MailPreset {
   appPasswordUrl: string | null;
 }
 
+// No Outlook / Microsoft 365 preset: Microsoft turned off password sign-in for IMAP and SMTP
+// (OAuth only), and the mail backend supports passwords only. See `oauthOnlyHost`.
 export const MAIL_PRESETS: MailPreset[] = [
   {
     id: "gmail",
@@ -35,20 +37,6 @@ export const MAIL_PRESETS: MailPreset[] = [
     smtp_security: "tls",
     appPassword: true,
     appPasswordUrl: "https://myaccount.google.com/apppasswords",
-  },
-  {
-    id: "outlook",
-    label: "Outlook / Microsoft 365",
-    mark: "O",
-    color: "#2563EB",
-    imap_host: "outlook.office365.com",
-    imap_port: 993,
-    imap_security: "tls",
-    smtp_host: "smtp.office365.com",
-    smtp_port: 587,
-    smtp_security: "starttls",
-    appPassword: true,
-    appPasswordUrl: "https://account.live.com/proofs/AppPassword",
   },
   {
     id: "icloud",
@@ -147,4 +135,12 @@ export function detectPreset(imapHost: string): PresetId {
   const host = imapHost.trim().toLowerCase();
   const found = MAIL_PRESETS.find((p) => p.id !== "generic" && p.imap_host === host);
   return found?.id ?? "generic";
+}
+
+/** Microsoft mail servers that accept only OAuth sign-in, which Flusso does not support yet. */
+const OAUTH_ONLY_HOSTS = ["outlook.office365.com", "smtp.office365.com", "outlook.live.com", "imap-mail.outlook.com", "smtp-mail.outlook.com"];
+
+export function oauthOnlyHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/\.$/, "");
+  return OAUTH_ONLY_HOSTS.includes(h);
 }

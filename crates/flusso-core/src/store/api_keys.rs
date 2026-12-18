@@ -12,6 +12,9 @@ use crate::error::{AuthFailure, CoreError, Result};
 use crate::models::{ApiKey, ApiKeyInput, CreatedApiKey};
 use crate::util::{Timestamp, new_id, now, ts_to_sql};
 
+/// Note stored on the pending actions of a revoked or deleted key.
+const KEY_GONE_NOTE: &str = "Annullata: la chiave API che l'ha chiesta è stata revocata o eliminata";
+
 /// Every key starts with this.
 pub const API_KEY_PREFIX: &str = "flusso_";
 const RANDOM_LEN: usize = 40;
@@ -155,7 +158,8 @@ impl Store {
         })
     }
 
-    /// Revokes a key (idempotent: keeps the first revocation time).
+    /// Revokes a key (idempotent: keeps the first revocation time). Its pending actions are
+    /// cancelled, so nothing it queued can still be approved.
     pub fn revoke_api_key(&self, id: &str) -> Result<ApiKey> {
         self.with_tx(|tx| {
             get_record(tx, id)?;
@@ -163,17 +167,20 @@ impl Store {
                 "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, ?2) WHERE id = ?1",
                 params![id, ts_to_sql(&now())],
             )?;
+            super::cancel_pending_of_key(tx, id, KEY_GONE_NOTE)?;
             get_record(tx, id).map(|r| r.key)
         })
     }
 
-    /// Deletes a key and the auto rules restricted to it. Its actions/activity stay in history.
+    /// Deletes a key and the auto rules restricted to it; its pending actions are cancelled.
+    /// Its actions/activity stay in history.
     pub fn delete_api_key(&self, id: &str) -> Result<()> {
         self.with_tx(|tx| {
             if tx.execute("DELETE FROM api_keys WHERE id = ?1", [id])? == 0 {
                 return Err(CoreError::not_found("API key", id));
             }
             tx.execute("DELETE FROM auto_rules WHERE api_key_id = ?1", [id])?;
+            super::cancel_pending_of_key(tx, id, KEY_GONE_NOTE)?;
             Ok(())
         })
     }
@@ -283,5 +290,35 @@ mod tests {
         s.delete_api_key(&k.id).unwrap();
         assert!(matches!(s.get_api_key(&k.id), Err(CoreError::NotFound { .. })));
         assert!(s.delete_api_key(&k.id).is_err());
+    }
+
+    #[test]
+    fn revoking_or_deleting_a_key_cancels_its_pending_actions() {
+        use crate::models::ActionStatus;
+        use crate::store::actions::tests::new_action;
+        let s = store();
+        let k = s.create_api_key(&input("Leaked")).unwrap().key;
+        let other = s.create_api_key(&input("Other")).unwrap().key;
+        let with_key = |id: &str| {
+            let mut a = new_action("files_delete");
+            a.api_key_id = Some(id.to_owned());
+            a
+        };
+        let mine = s.insert_action(&with_key(&k.id)).unwrap();
+        let theirs = s.insert_action(&with_key(&other.id)).unwrap();
+        let mut done = with_key(&k.id);
+        done.decision = Some(crate::models::DecidedBy::User);
+        let approved = s.insert_action(&done).unwrap();
+
+        s.revoke_api_key(&k.id).unwrap();
+        let a = s.get_action(&mine.id).unwrap();
+        assert_eq!(a.status, ActionStatus::Cancelled);
+        assert_eq!(a.decided_by, Some(crate::models::DecidedBy::System));
+        assert!(!s.approve_action(&mine.id, &crate::models::DecidedBy::User, None).unwrap());
+        assert_eq!(s.get_action(&theirs.id).unwrap().status, ActionStatus::Pending);
+        assert_eq!(s.get_action(&approved.id).unwrap().status, ActionStatus::Approved, "only pending ones");
+
+        s.delete_api_key(&other.id).unwrap();
+        assert_eq!(s.get_action(&theirs.id).unwrap().status, ActionStatus::Cancelled);
     }
 }

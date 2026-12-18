@@ -6,8 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -24,6 +23,8 @@ use crate::guidelines;
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Largest accepted request body (a `files_write` of 10 MiB in base64 fits).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Results whose text is longer than this are sent without the duplicate `structuredContent`.
+pub const STRUCTURED_MAX_TEXT_BYTES: usize = 32 * 1024;
 /// How long a stop waits for in-flight requests before aborting them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -146,12 +147,28 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_owned())
 }
 
+/// `WWW-Authenticate` of a 401: no `error` when the request carried no credentials (RFC 6750
+/// section 3.1), `invalid_token` with a description otherwise.
+fn www_authenticate(had_token: bool, failure: flusso_core::AuthFailure) -> HeaderValue {
+    if had_token {
+        HeaderValue::from_str(&format!(
+            "Bearer realm=\"FlussoMCP\", error=\"invalid_token\", error_description=\"{failure}\""
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("Bearer realm=\"FlussoMCP\", error=\"invalid_token\""))
+    } else {
+        HeaderValue::from_static("Bearer realm=\"FlussoMCP\"")
+    }
+}
+
 async fn post_mcp(
     State(engine): State<Engine>,
-    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
-    body: Bytes,
+    request: Request,
 ) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    // Origin and key are checked before the body is read: an unauthenticated client cannot
+    // make the server buffer (up to MAX_BODY_BYTES) request bodies.
     if let Some(origin) = headers.get(header::ORIGIN) {
         let ok = origin.to_str().is_ok_and(origin_allowed);
         if !ok {
@@ -159,17 +176,16 @@ async fn post_mcp(
         }
     }
 
-    let key = match engine.authenticate(bearer(&headers).as_deref()) {
+    let token = bearer(headers);
+    let key = match engine.authenticate(token.as_deref()) {
         Ok(k) => k,
         Err(failure) => {
             let mut r = json_response(
                 StatusCode::UNAUTHORIZED,
                 &rpc_error(&Value::Null, -32001, format!("unauthorized: {failure}")),
             );
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"FlussoMCP\", error=\"invalid_token\""),
-            );
+            let had_token = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, www_authenticate(had_token, failure));
             return r;
         }
     };
@@ -184,6 +200,15 @@ async fn post_mcp(
         }
     }
 
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &rpc_error(&Value::Null, INVALID_REQUEST, "request body too large or unreadable"),
+            );
+        }
+    };
     let message: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -339,11 +364,15 @@ async fn dispatch(engine: &Engine, ctx: &CallContext, method: &str, params: &Val
                 return Err((INVALID_PARAMS, "arguments must be an object".to_owned()));
             }
             match engine.call_tool(ctx, name, args).await {
-                Ok(r) => Ok(json!({
-                    "content": [{"type": "text", "text": r.text}],
-                    "structuredContent": r.structured,
-                    "isError": r.is_error,
-                })),
+                Ok(r) => {
+                    // No tool declares an outputSchema, so structuredContent is optional: a large
+                    // result (a file part, a long listing) is sent once, as text, not twice.
+                    let mut out = json!({ "content": [{"type": "text", "text": r.text}], "isError": r.is_error });
+                    if r.text.len() <= STRUCTURED_MAX_TEXT_BYTES {
+                        out["structuredContent"] = r.structured;
+                    }
+                    Ok(out)
+                }
                 Err(CallError::UnknownTool(n)) => Err((INVALID_PARAMS, format!("Unknown tool: {n}"))),
                 Err(CallError::Internal(e)) => Err(internal(e)),
             }

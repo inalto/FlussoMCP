@@ -113,7 +113,7 @@ pub(crate) fn insert_folder(c: &Connection, f: &Folder) -> Result<()> {
     Ok(())
 }
 
-fn get_folder_conn(c: &Connection, id: &str) -> Result<Folder> {
+pub(crate) fn get_folder_conn(c: &Connection, id: &str) -> Result<Folder> {
     let mut f = c
         .query_row(&format!("SELECT {FOLDER_COLS} FROM folders WHERE id = ?1"), [id], row_to_folder)
         .optional()?

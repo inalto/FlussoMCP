@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Repeat, Trash2 } from "lucide-react";
+import { AlertTriangle, Repeat, Trash2 } from "lucide-react";
+import { ruleRiskKey, ruleScopeKey } from "@/lib/rules";
 import { useT, useLocalT } from "@/i18n";
 import { errorMessage } from "@/lib/api";
 import { useApiKeys, useApiMutation, useFolders, useMailAccounts } from "@/lib/api/hooks";
@@ -9,7 +10,7 @@ import { useNow } from "@/lib/hooks";
 import { navigate } from "@/lib/router";
 import { familyTileClass, toolMeta } from "@/lib/tools";
 import { cn } from "@/lib/cn";
-import { Badge, Button, Card, ConfirmDialog, EmptyState, IconButton, Section, Switch, toast } from "@/components/ui";
+import { Badge, Button, Card, ConfirmDialog, EmptyState, IconButton, Section, Switch, Tooltip, toast } from "@/components/ui";
 import { messages } from "./messages";
 
 export function RulesSection({ rules }: { rules: AutoRule[] }) {
@@ -72,6 +73,7 @@ export function RulesSection({ rules }: { rules: AutoRule[] }) {
               const Icon = meta.icon;
               const label = meta.label ? t(meta.label) : rule.tool;
               const { who, where } = describe(rule);
+              const riskKey = ruleRiskKey(rule.tool);
               return (
                 <li key={rule.id} className="flex items-center gap-3 px-4 py-3">
                   <div className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg [&_svg]:size-4", familyTileClass(meta.family, meta.destructive), !rule.enabled && "opacity-50")}>
@@ -81,10 +83,20 @@ export function RulesSection({ rules }: { rules: AutoRule[] }) {
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span className="text-base font-medium text-fg">{label}</span>
                       {!rule.enabled ? <Badge size="sm">{lt("rules.disabledBadge")}</Badge> : null}
+                      {riskKey && rule.enabled ? (
+                        <Tooltip content={t(riskKey)}>
+                          <span tabIndex={0} className="inline-flex rounded-full outline-none focus-visible:ring-2 focus-visible:ring-danger/50">
+                            <Badge tone="danger" size="sm" icon={<AlertTriangle />}>
+                              {lt("rules.riskBadge")}
+                            </Badge>
+                          </span>
+                        </Tooltip>
+                      ) : null}
                     </div>
                     <p className="text-sm text-fg-muted">
                       {who} · {where}
                     </p>
+                    <p className="text-sm text-fg-subtle">{lt("rules.breadth", { scope: t(ruleScopeKey(rule.tool)) })}</p>
                     {rule.note ? <p className="mt-0.5 truncate text-sm text-fg-subtle italic">{rule.note}</p> : null}
                   </div>
                   <div className="hidden shrink-0 text-right text-sm sm:block">

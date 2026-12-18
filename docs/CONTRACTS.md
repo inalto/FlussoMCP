@@ -71,7 +71,7 @@ All "get" methods return `CoreError::NotFound` when missing; unique-name clashes
 | Area | Methods |
 |---|---|
 | open | `Store::open(path)`, `Store::open_in_memory()`, `path()`, `schema_version()` (WAL, foreign keys, migrations via `user_version`, idempotent seeds) |
-| settings | `get_settings() -> Settings`, `update_settings(&SettingsPatch) -> Settings` (validated), `set_server_paused(bool) -> Settings`, `set_auto_approve(AutoApprove) -> Settings`, `get_setting_value(key) -> Option<Value>`, `set_setting_value(key, &Value)` (any key; `internal.*` free for bookkeeping). Keys in `store::setting_keys`. `store::MAX_WAIT_SECONDS = 120`. |
+| settings | `get_settings() -> Settings`, `update_settings(&SettingsPatch) -> Settings` (validated), `set_server_paused(bool) -> Settings`, `set_auto_approve(AutoApprove) -> Settings`, `get_setting_value(key) -> Option<Value>`, `set_setting_value(key, &Value)` (any key; `internal.*` free for bookkeeping). Keys in `store::setting_keys`. `store::MAX_WAIT_SECONDS = 45` (= the engine's per-call cap; stored/imported larger values are clamped). |
 | tags | `list_tags`, `list_tags_with_usage -> Vec<TagWithUsage>`, `get_tag`, `find_tag_by_name` (case-insensitive), `tag_ids_by_names(&[String])`, `create_tag(&TagInput)`, `update_tag(id, &TagInput)`, `delete_tag` (builtin -> `Conflict`), `set_tags_for_target(kind, target_id, &[tag_id]) -> Vec<String>`, `tags_for_target(kind, id)`, `tag_map(kind) -> HashMap<target_id, Vec<tag_id>>`, `targets_with_tag(kind, tag_id)`, `list_taggings` |
 | mail accounts | `list_mail_accounts`, `get_mail_account`, `create_mail_account(&MailAccountInput)`, `update_mail_account(id, &input)`, `set_mail_account_enabled`, `set_mail_account_secret_ref(id, Option<&str>)`, `record_mail_account_check(id, ok, error)`, `delete_mail_account` (also deletes its secret row, taggings and rules scoped to it) |
 | categories | `list_categories` (by `sort`), `get_category`, `create_category`, `update_category`, `delete_category` (`Conflict` if not empty), `reorder_categories(&[id]) -> Vec<Category>` |
@@ -193,7 +193,7 @@ impl Engine {
   pub async fn edit_and_approve(&self, id: &str, args: Value, note: Option<String>) -> Result<Action>;
   pub async fn approve_bulk(&self, ids: &[String]) -> BulkResult;
   pub async fn reject_bulk(&self, ids: &[String], note: Option<String>) -> BulkResult;
-  pub async fn create_rule_from_action(&self, id: &str, how: &RuleFromAction) -> Result<AutoRule>; // + approves it
+  pub async fn create_rule_from_action(&self, id: &str, how: &RuleFromAction) -> Result<RuleFromActionResult>; // + approves it; returns the rule and the final action (no rule if the action is no longer pending)
   // catalog & guidelines
   pub fn tools(&self) -> Result<Vec<ToolInfo>>;
   pub fn update_tool(&self, name: &str, patch: &ToolSettingsPatch) -> Result<ToolInfo>;
@@ -246,7 +246,7 @@ Credentials: `mail_account_create/update` with `password` -> `vault.put(mail_sec
 | `action_edit_approve` | `{id, args, note?}` | `Action` |
 | `actions_approve_bulk` | `{ids}` | `BulkResult` |
 | `actions_reject_bulk` | `{ids, note?}` | `BulkResult` |
-| `action_create_rule` | `{id, how: RuleFromAction}` | `AutoRule` |
+| `action_create_rule` | `{id, how: RuleFromAction}` | `RuleFromActionResult` (`{rule, action}`) |
 | `auto_approve_set` | `{duration: "off"\|"15m"\|"1h"\|"forever"}` | `Settings` |
 | `server_set_paused` | `{paused}` | `ServerStatus` |
 | `activity_list` | `{filter: ActivityFilter}` | `Page<ActivityEntry>` |

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, FileJson, GitMerge, Lock, Replace, TriangleAlert } from "lucide-react";
+import { CircleCheck, FileJson, GitMerge, Lock, Replace, ShieldAlert, TriangleAlert } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { cn } from "@/lib/cn";
 import { useLocalT, useT } from "@/i18n";
@@ -38,6 +38,63 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
+/** The backend marks security warnings with an "ATTENZIONE:" prefix (always Italian). */
+const SECURITY_PREFIX = /^\s*ATTENZIONE:\s*/i;
+
+function splitWarnings(warnings: string[]): { security: string[]; notes: string[] } {
+  const security: string[] = [];
+  const notes: string[] = [];
+  for (const w of warnings) {
+    if (SECURITY_PREFIX.test(w)) {
+      const text = w.replace(SECURITY_PREFIX, "");
+      security.push(text.charAt(0).toUpperCase() + text.slice(1));
+    } else {
+      notes.push(w);
+    }
+  }
+  return { security, notes };
+}
+
+/** Security warnings: red, at the top, impossible to miss. */
+function SecurityBox({ title, body, items, children }: { title: string; body?: string; items: string[]; children?: React.ReactNode }) {
+  return (
+    <section role="alert" className="flex flex-col gap-3 rounded-lg border-2 border-danger/60 bg-danger-soft p-3.5 text-danger-fg">
+      <div className="flex gap-2.5">
+        <ShieldAlert className="mt-0.5 size-5 shrink-0" aria-hidden />
+        <div className="min-w-0">
+          <h3 className="text-base font-semibold">{title}</h3>
+          {body ? <p className="mt-0.5 text-sm">{body}</p> : null}
+        </div>
+      </div>
+      <ul className="flex flex-col gap-1.5 pl-[30px]">
+        {items.map((w) => (
+          <li key={w} className="selectable flex gap-2 text-sm leading-5 text-fg">
+            <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
+            <span className="min-w-0 break-words">{w}</span>
+          </li>
+        ))}
+      </ul>
+      {children}
+    </section>
+  );
+}
+
+function NotesBox({ title, items }: { title: string | null; items: string[] }) {
+  return (
+    <div role="note" className="flex gap-2.5 rounded-lg bg-pending-soft px-3 py-2.5 text-sm text-pending-fg">
+      <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+      <div className="min-w-0">
+        {title ? <p className="mb-1 font-semibold">{title}</p> : null}
+        <ul className="flex flex-col gap-1">
+          {items.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 /** Two-step import: review what the file contains, choose merge or replace, confirm, apply. */
 export function ImportDialog({ selection, onClose }: { selection: ImportSelection | null; onClose: () => void }) {
   const lt = useLocalT(settingsMessages);
@@ -50,7 +107,12 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
   const [busy, setBusy] = useState(false);
+  // Security warnings ("ATTENZIONE: …") must be acknowledged explicitly before applying.
+  const [acked, setAcked] = useState(false);
   const topRef = useRef<HTMLDivElement>(null);
+  // One safety backup per file: retrying after a wrong passphrase must not take another one
+  // (each backup rotates out an older daily backup, and nothing changed since the first).
+  const backedUp = useRef(false);
   const backup = useApiMutation("backup_now");
   const apply = useApiMutation("config_import_apply");
 
@@ -64,6 +126,8 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
       setPassError(null);
       setError(null);
       setReport(null);
+      setAcked(false);
+      backedUp.current = false;
     }
   }, [selection]);
 
@@ -78,6 +142,9 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
 
   if (!selection) return null;
   const { preview } = selection;
+  const { security, notes } = splitWarnings(preview.warnings);
+  const needsAck = security.length > 0;
+  const reportSplit = splitWarnings(report?.warnings ?? []);
   const replace = mode === "replace";
   const nonEmpty = COUNT_ROWS.filter((r) => preview.counts[r.key] > 0);
 
@@ -86,7 +153,10 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
     setError(null);
     setPassError(null);
     try {
-      if (backupFirst) await backup.mutateAsync({});
+      if (backupFirst && !backedUp.current) {
+        await backup.mutateAsync({});
+        backedUp.current = true;
+      }
       const result = await apply.mutateAsync({ path: selection.path, mode, passphrase: pass.trim() ? pass : null });
       setReport(result);
       setStep("done");
@@ -120,7 +190,7 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
             <Button variant="secondary" onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button variant="primary" onClick={() => setStep("confirm")}>
+            <Button variant="primary" disabled={needsAck && !acked} onClick={() => setStep("confirm")}>
               {lt("continue")}
             </Button>
           </>
@@ -129,7 +199,7 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
             <Button variant="secondary" disabled={busy} onClick={() => setStep("review")}>
               {lt("back")}
             </Button>
-            <Button variant={replace ? "danger" : "primary"} loading={busy} onClick={() => void run()}>
+            <Button variant={replace ? "danger" : "primary"} loading={busy} disabled={needsAck && !acked} onClick={() => void run()}>
               {busy ? lt("importing") : replace ? lt("importApplyReplace") : lt("importApply")}
             </Button>
           </>
@@ -151,21 +221,24 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
             </p>
           </div>
 
+          {security.length > 0 ? (
+            <SecurityBox
+              title={lt(security.length === 1 ? "importSecurityTitle_one" : "importSecurityTitle_other", { count: security.length })}
+              body={lt("importSecurityBody")}
+              items={security}
+            >
+              <div className="border-t border-danger/30 pt-3">
+                <Checkbox checked={acked} onCheckedChange={(v) => setAcked(v === true)} label={lt("importSecurityAck")} description={acked ? undefined : lt("importSecurityAckHint")} />
+              </div>
+            </SecurityBox>
+          ) : null}
+
           <div>
             <h3 className="mb-2 text-sm font-semibold text-fg-muted">{lt("importCounts")}</h3>
             <CountChips rows={nonEmpty} counts={preview.counts} />
           </div>
 
-          {preview.warnings.length > 0 ? (
-            <div role="note" className="flex gap-2.5 rounded-lg bg-pending-soft px-3 py-2.5 text-sm text-pending-fg">
-              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              <ul className="flex flex-col gap-1">
-                {preview.warnings.map((w) => (
-                  <li key={w}>{w}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          {notes.length > 0 ? <NotesBox title={security.length > 0 ? lt("importOtherNotes") : null} items={notes} /> : null}
 
           <div>
             <h3 className="mb-2 text-sm font-semibold text-fg-muted">{lt("importMode")}</h3>
@@ -203,6 +276,12 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
       ) : step === "confirm" ? (
         <div className="flex flex-col gap-4">
           <p className={cn("text-base", replace ? "text-fg" : "text-fg-muted")}>{replace ? lt("confirmReplaceBody") : lt("confirmMergeBody")}</p>
+          {needsAck ? (
+            <p className="flex gap-2 rounded-lg border border-danger/40 bg-danger-soft px-3 py-2.5 text-sm font-medium text-danger-fg">
+              <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+              {lt("importSecurityReminder")}
+            </p>
+          ) : null}
           <Checkbox checked={backupFirst} onCheckedChange={(v) => setBackupFirst(v === true)} label={lt("backupFirst")} description={lt("backupFirstDesc")} />
           {error ? (
             <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger-fg selectable">
@@ -213,16 +292,8 @@ export function ImportDialog({ selection, onClose }: { selection: ImportSelectio
       ) : report ? (
         <div className="flex flex-col gap-4">
           <CountChips rows={COUNT_ROWS.filter((r) => report.counts[r.key] > 0)} counts={report.counts} />
-          {report.warnings.length > 0 ? (
-            <div role="note" className="flex gap-2.5 rounded-lg bg-pending-soft px-3 py-2.5 text-sm text-pending-fg">
-              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              <ul className="flex flex-col gap-1">
-                {report.warnings.map((w) => (
-                  <li key={w}>{w}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          {reportSplit.security.length > 0 ? <SecurityBox title={lt("importReportSecurity")} items={reportSplit.security} /> : null}
+          {reportSplit.notes.length > 0 ? <NotesBox title={reportSplit.security.length > 0 ? lt("importOtherNotes") : null} items={reportSplit.notes} /> : null}
           {report.counts.secrets === 0 && preview.has_secrets ? <p className="text-sm text-fg-subtle">{lt("importMissingSecrets")}</p> : null}
         </div>
       ) : null}

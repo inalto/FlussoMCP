@@ -356,38 +356,69 @@ async fn move_and_trash() {
     b.delete(&ctx, "Report", true).await.unwrap();
 }
 
-#[tokio::test]
-async fn search_is_restricted_to_the_subtree() {
-    let server = MockServer::start().await;
-    mock_root(&server).await;
+async fn mock_children(server: &MockServer, parent: &str, list: Vec<serde_json::Value>) {
     Mock::given(method("GET"))
         .and(path("/drive/v3/files"))
-        .and(query_param("q", "name contains 'fattura' and trashed = false"))
-        .respond_with(files(vec![
+        .and(query_param("q", format!("'{parent}' in parents and trashed = false").as_str()))
+        .respond_with(files(list))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn search_walks_the_subtree_and_matches_inside_words() {
+    let server = MockServer::start().await;
+    mock_root(&server).await;
+    // nothing outside the configured root is ever queried
+    mock_children(
+        &server,
+        "ROOT",
+        vec![file("R1", "Report", FOLDER, &["ROOT"]), file("T1", "fattura.txt", "text/plain", &["ROOT"])],
+    )
+    .await;
+    mock_children(
+        &server,
+        "R1",
+        vec![
             file("H1", "fattura-1.pdf", "application/pdf", &["R1"]),
-            file("H2", "fattura-2.pdf", "application/pdf", &["OUT"]),
-            file("H3", "fattura.txt", "text/plain", &["R1"]),
-        ]))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/drive/v3/files/R1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(file("R1", "Report", FOLDER, &["ROOT"])))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/drive/v3/files/OUT"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(file("OUT", "Shared", FOLDER, &[])))
-        .mount(&server)
-        .await;
+            file("H2", "Annual_Report.pdf", "application/pdf", &["R1"]),
+        ],
+    )
+    .await;
     let folder = drive_folder(FolderAccess::Read);
     let raw = secret(Some("ok"), 3600);
     let ctx = StorageCtx { folder: &folder, secret: Some(&raw), secret_sink: &NoopSecretSink };
+    let b = backend(&server);
     let q = FileSearchQuery { path: String::new(), query: "fattura*.pdf".into(), content: false, max_results: 10 };
-    let hits = backend(&server).search(&ctx, &q).await.unwrap();
-    let paths: Vec<_> = hits.iter().map(|h| h.entry.path.as_str()).collect();
+    let paths: Vec<_> = b.search(&ctx, &q).await.unwrap().into_iter().map(|h| h.entry.path).collect();
     assert_eq!(paths, ["Report/fattura-1.pdf"]);
+    // Drive's `name contains 'port'` would miss these (it matches word prefixes only)
+    let q = FileSearchQuery { path: String::new(), query: "port".into(), content: false, max_results: 10 };
+    let paths: Vec<_> = b.search(&ctx, &q).await.unwrap().into_iter().map(|h| h.entry.path).collect();
+    assert_eq!(paths, ["Report", "Report/Annual_Report.pdf"]);
+}
+
+#[tokio::test]
+async fn failed_move_does_not_trash_the_destination() {
+    let server = MockServer::start().await;
+    mock_root(&server).await;
+    mock_child(&server, "root", "a.txt", vec![file("F1", "a.txt", "text/plain", &["ROOT"])]).await;
+    mock_child(&server, "root", "b.txt", vec![file("F2", "b.txt", "text/plain", &["ROOT"])]).await;
+    Mock::given(method("PATCH"))
+        .and(path("/drive/v3/files/F1"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": {"code": 403, "message": "no"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/drive/v3/files/F2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "F2"})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let folder = drive_folder(FolderAccess::ReadWrite);
+    let raw = secret(Some("ok"), 3600);
+    let ctx = StorageCtx { folder: &folder, secret: Some(&raw), secret_sink: &NoopSecretSink };
+    assert!(backend(&server).rename(&ctx, "a.txt", "b.txt", true).await.is_err());
 }
 
 #[tokio::test]

@@ -32,6 +32,9 @@ pub const ERR_INTERNAL: i64 = -32603;
 pub const ERR_UNREACHABLE: i64 = -32000;
 /// Server-defined range: the API key was rejected.
 pub const ERR_AUTH: i64 = -32001;
+/// Server-defined range: FlussoMCP was reached but did not answer in time (the call may still
+/// have been carried out).
+pub const ERR_TIMEOUT: i64 = -32002;
 
 const AUTH_MESSAGE: &str = "FlussoMCP ha rifiutato la chiave API (401): controlla --key / FLUSSO_API_KEY \
      e che la chiave non sia revocata o scaduta.";
@@ -145,7 +148,16 @@ pub struct Bridge {
 impl Bridge {
     /// Builds the HTTP client (rustls, no OpenSSL).
     pub fn new(config: Config) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(REQUEST_TIMEOUT).build()?;
+        Self::with_request_timeout(config, REQUEST_TIMEOUT)
+    }
+
+    /// Like [`Bridge::new`] with a custom whole-request timeout (tests).
+    ///
+    /// Proxies are never used: the bridge talks to the FlussoMCP app on this machine (or on the
+    /// LAN), and sending that traffic through `HTTP_PROXY` / a system proxy would both break the
+    /// connection and hand the bearer key to a third party.
+    pub fn with_request_timeout(config: Config, timeout: Duration) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder().no_proxy().connect_timeout(CONNECT_TIMEOUT).timeout(timeout).build()?;
         Ok(Self { client, url: config.url, key: config.key })
     }
 
@@ -219,7 +231,16 @@ impl Bridge {
     }
 
     fn network_failure(&self, err: &reqwest::Error) -> Failure {
-        if err.is_connect() || err.is_timeout() {
+        // A connect timeout is also `is_timeout()`: check `is_connect()` first.
+        if !err.is_connect() && err.is_timeout() {
+            return Failure::new(
+                ERR_TIMEOUT,
+                "FlussoMCP è raggiungibile ma non ha risposto in tempo: la richiesta potrebbe essere stata \
+                 eseguita comunque. Prima di riprovare controlla con flusso_pending_actions o \
+                 flusso_action_status, per non creare un'azione doppia.",
+            );
+        }
+        if err.is_connect() {
             Failure::new(
                 ERR_UNREACHABLE,
                 format!(

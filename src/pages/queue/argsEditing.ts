@@ -19,6 +19,28 @@ export function bodyKey(args: JsonObject): string | null {
   return BODY_KEYS.find((k) => typeof args[k] === "string") ?? null;
 }
 
+/** HTML alternative of a mail body: most clients show it instead of the plain text. */
+export const HTML_BODY_KEY = "body_html";
+
+/** True when the AI sent an HTML version of the body alongside the plain text. */
+export function hasHtmlBody(args: JsonObject): boolean {
+  return typeof args[HTML_BODY_KEY] === "string" && args[HTML_BODY_KEY] !== "";
+}
+
+/**
+ * Writes an edited plain-text body. The editor cannot edit the HTML version, so once the text
+ * differs from the AI's, the HTML version is dropped (otherwise the recipient would still read
+ * the original wording); going back to the original text restores it.
+ */
+export function withEditedBody(original: JsonObject, args: JsonObject, key: string, text: string): JsonObject {
+  const next: JsonObject = { ...args, [key]: text };
+  if (hasHtmlBody(original)) {
+    if (text === original[key]) next[HTML_BODY_KEY] = original[HTML_BODY_KEY];
+    else delete next[HTML_BODY_KEY];
+  }
+  return next;
+}
+
 export function editorKind(tool: string, args: JsonValue): EditorKind {
   if (!isObject(args)) return "json";
   if ((tool === "mail_send" || tool === "mail_save_draft" || tool === "mail_reply") && bodyKey(args)) return "email";
@@ -68,6 +90,15 @@ export function invalidAddresses(text: string): string[] {
       return m ? m[1].trim() : p;
     })
     .filter((e) => !EMAIL_RE.test(e));
+}
+
+/** Error codes that mean "could not check right now" rather than "these arguments are wrong". */
+const TRANSIENT_CODES = new Set(["timeout", "network", "io", "protocol", "auth_failed", "secret", "database", "internal"]);
+
+/** True when a preview error comes from the server being unreachable, not from the arguments. */
+export function isTransientError(e: unknown): boolean {
+  const code = typeof e === "object" && e !== null && "code" in e ? (e as { code: unknown }).code : null;
+  return typeof code === "string" && TRANSIENT_CODES.has(code);
 }
 
 /** Top-level keys whose value changed between two argument objects. */

@@ -316,6 +316,18 @@ pub struct DeleteReceipt {
     pub trash_folder: String,
 }
 
+/// Where [`MailBackend::delete_messages`] puts the messages of a folder (shown in the approval
+/// preview before anything is deleted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTarget {
+    /// The source folder, with the server's own name.
+    pub folder: String,
+    /// The account's Trash folder.
+    pub trash_folder: String,
+    /// The source is the Trash itself: the messages are removed for good (expunged).
+    pub permanent: bool,
+}
+
 /// Email backend. `secret` is the account password (empty string if none stored).
 #[async_trait]
 pub trait MailBackend: Send + Sync {
@@ -367,7 +379,8 @@ pub trait MailBackend: Send + Sync {
         uids: &[u32],
         change: &FlagChange,
     ) -> BackendResult<()>;
-    /// Moves messages to the Trash folder (never expunges).
+    /// Moves messages to the Trash folder; when `folder` is the Trash itself they are removed
+    /// for good (see [`MailBackend::delete_target`]).
     async fn delete_messages(
         &self,
         account: &MailAccount,
@@ -375,6 +388,9 @@ pub trait MailBackend: Send + Sync {
         folder: &str,
         uids: &[u32],
     ) -> BackendResult<DeleteReceipt>;
+    /// What a deletion from `folder` would do, resolved exactly like `delete_messages`:
+    /// `NotFound` when the folder or the account's Trash does not exist.
+    async fn delete_target(&self, account: &MailAccount, secret: &str, folder: &str) -> BackendResult<DeleteTarget>;
 }
 
 // ---------------------------------------------------------------------------------------------

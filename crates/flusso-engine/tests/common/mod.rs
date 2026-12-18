@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use flusso_core::backend::{
-    ConnectionReport, DeleteReceipt, DraftReceipt, FileBytes, FileEntry, FileKind, FileSearchHit, FileSearchQuery,
-    FileStat, FlagChange, MailFolder, MailMessage, MailQuery, MailSummary, MoveReceipt, OutgoingMail, ReadMailOptions,
-    ReplyMode, ReplyRequest, SendReceipt, WriteOptions, file_name_of, parent_rel_path,
+    ConnectionReport, DeleteReceipt, DeleteTarget, DraftReceipt, FileBytes, FileEntry, FileKind, FileSearchHit,
+    FileSearchQuery, FileStat, FlagChange, MailFolder, MailMessage, MailQuery, MailSummary, MoveReceipt, OutgoingMail,
+    ReadMailOptions, ReplyMode, ReplyRequest, SendReceipt, WriteOptions, file_name_of, parent_rel_path,
 };
 use flusso_core::models::{
     ApiKey, ApiKeyInput, ApiKeyScopes, CATEGORY_ARCHIVE_ID, CATEGORY_DOCUMENTS_ID, Folder, FolderAccess, FolderConfig,
@@ -33,6 +33,10 @@ pub struct FakeMail {
     pub flagged: Mutex<Vec<(Vec<u32>, FlagChange)>>,
     pub deleted: Mutex<Vec<(String, Vec<u32>)>>,
     pub secrets: Mutex<Vec<String>>,
+    /// UIDs that do not exist in any folder.
+    pub absent_uids: Mutex<Vec<u32>>,
+    /// Folder (case-insensitive) detected as the Trash; deleting from it is permanent.
+    pub trash: Mutex<Option<String>>,
 }
 
 fn summary(folder: &str, uid: u32) -> MailSummary {
@@ -90,7 +94,14 @@ impl MailBackend for FakeMail {
         folder: &str,
         uids: &[u32],
     ) -> BackendResult<Vec<MailSummary>> {
-        Ok(uids.iter().map(|u| summary(folder, *u)).collect())
+        let absent = self.absent_uids.lock().unwrap().clone();
+        Ok(uids.iter().filter(|u| !absent.contains(u)).map(|u| summary(folder, *u)).collect())
+    }
+    async fn delete_target(&self, _a: &MailAccount, _s: &str, folder: &str) -> BackendResult<DeleteTarget> {
+        let trash = self.trash.lock().unwrap().clone().unwrap_or_else(|| "Trash".into());
+        let permanent = folder.trim().eq_ignore_ascii_case(&trash);
+        let folder = if permanent { trash.clone() } else { folder.trim().to_owned() };
+        Ok(DeleteTarget { folder, trash_folder: trash, permanent })
     }
     async fn read(
         &self,

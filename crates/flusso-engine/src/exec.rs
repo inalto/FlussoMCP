@@ -1,8 +1,14 @@
 //! Running tools: read tools immediately, executive tools once approved (exactly once, from
 //! [`Engine::execute_now`]).
 
-use flusso_core::backend::{FileContent, FileSearchQuery, FlagChange, MailQuery, ReadMailOptions, WriteOptions};
-use flusso_core::models::{Action, ActionFilter, ActionStatus, Folder, GuidelineScope, MailAccount, ResourceKind};
+use flusso_core::BackendError;
+use flusso_core::backend::{
+    FileContent, FileKind, FileSearchQuery, FlagChange, MailQuery, ReadMailOptions, StorageCtx, WriteOptions,
+};
+use flusso_core::models::{
+    Action, ActionFilter, ActionPreview, ActionStatus, ApiKey, FilePreview, FilePreviewOp, Folder, GuidelineScope,
+    MailAccount, ResourceKind,
+};
 use serde_json::{Value, json};
 
 use crate::access::{self, CallContext, resolve_account, resolve_folder};
@@ -11,11 +17,20 @@ use crate::catalog::ToolDef;
 use crate::catalog::names::*;
 use crate::engine::{Engine, ToolResult, action_status_json};
 use crate::error::ToolError;
-use crate::preview::{compose_outgoing, reply_request};
+use crate::preview::{
+    DIFF_MAX_BYTES, TITLE_DELETE_DIR, TITLE_DELETE_FILE, TITLE_DELETE_PERMANENT, compose_outgoing, finalize_reply,
+    reply_request, sha256_hex,
+};
 
 const DEFAULT_SEARCH_LIMIT: u32 = 20;
-const DEFAULT_READ_BYTES: u64 = 256 * 1024;
+/// Default part size of `files_read`: big enough for most text files, small enough not to fill
+/// the model's context with one call.
+const DEFAULT_READ_BYTES: u64 = 64 * 1024;
 const MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
+/// Furthest `files_read` reads into a file (the parts before `offset` are read and dropped).
+const MAX_READ_OFFSET: u64 = 64 * 1024 * 1024;
+const DEFAULT_LIST_LIMIT: u32 = 200;
+const MAX_LIST_LIMIT: u32 = 1000;
 const DEFAULT_BODY_CHARS: usize = 20_000;
 
 type ToolOutcome = Result<Value, ToolError>;
@@ -71,13 +86,18 @@ impl Engine {
                     before: a.before,
                     unseen_only: a.unread_only,
                     flagged_only: a.flagged_only,
-                    limit: a.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+                    // One more than asked: tells whether the result was cut.
+                    limit: a.limit.unwrap_or(DEFAULT_SEARCH_LIMIT) + 1,
                 };
-                let messages = inner.mail.search(&account, &secret, &query).await?;
+                let limit = a.limit.unwrap_or(DEFAULT_SEARCH_LIMIT) as usize;
+                let mut messages = inner.mail.search(&account, &secret, &query).await?;
+                let truncated = messages.len() > limit;
+                messages.truncate(limit);
                 Ok(json!({
                     "account": account.name,
                     "folder": a.folder,
                     "count": messages.len(),
+                    "truncated": truncated,
                     "messages": messages,
                 }))
             }
@@ -120,22 +140,54 @@ impl Engine {
                 let folder = resolve_folder(store, key, &a.folder, false)?;
                 let handle = inner.folder_handle(&folder)?;
                 let entries = inner.storage.list(&handle.ctx(), &path).await?;
-                Ok(json!({ "folder": folder.name, "path": path, "entries": entries }))
+                let total = entries.len();
+                let offset = a.offset.unwrap_or(0) as usize;
+                let limit = a.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT) as usize;
+                let page: Vec<_> = entries.into_iter().skip(offset).take(limit).collect();
+                let next = offset.saturating_add(page.len());
+                let truncated = next < total;
+                let mut v = json!({
+                    "folder": folder.name,
+                    "path": path,
+                    "total": total,
+                    "offset": offset,
+                    "truncated": truncated,
+                    "entries": page,
+                });
+                if truncated {
+                    v["next_offset"] = json!(next);
+                }
+                Ok(v)
             }
             FILES_READ => {
                 let a: args::FilesReadArgs = args::parse(raw)?;
                 let path = args::rel_path(&a.path, false)?;
                 let max = a.max_bytes.unwrap_or(DEFAULT_READ_BYTES).clamp(1, MAX_READ_BYTES);
+                let offset = a.offset.unwrap_or(0);
+                if offset > MAX_READ_OFFSET {
+                    return Err(ToolError::invalid(format!("offset cannot be larger than {MAX_READ_OFFSET} bytes")));
+                }
                 let folder = resolve_folder(store, key, &a.folder, false)?;
                 let handle = inner.folder_handle(&folder)?;
-                let bytes = inner.storage.read(&handle.ctx(), &path, max).await?;
+                let mut bytes = inner.storage.read(&handle.ctx(), &path, offset + max).await?;
+                let skipped = read_start(&bytes.data, offset);
+                bytes.data.drain(..skipped);
                 let content = FileContent::from_bytes(&bytes, a.allow_base64).ok_or_else(|| {
                     ToolError::invalid(format!(
                         "'{path}' is a binary file; call files_read again with allow_base64: true to get it as base64"
                     ))
                 })?;
+                let returned = match content.encoding {
+                    flusso_core::backend::ContentEncoding::Utf8 => content.content.len(),
+                    flusso_core::backend::ContentEncoding::Base64 => bytes.data.len(),
+                } as u64;
+                let truncated = content.truncated;
                 let mut v = serde_json::to_value(content).map_err(|e| ToolError::Core(e.into()))?;
                 v["folder"] = json!(folder.name);
+                v["offset"] = json!(skipped as u64);
+                if truncated {
+                    v["next_offset"] = json!(skipped as u64 + returned);
+                }
                 Ok(v)
             }
             FILES_SEARCH => {
@@ -152,8 +204,13 @@ impl Engine {
                     content: a.content,
                     max_results: a.max_results.unwrap_or(50).clamp(1, 200),
                 };
-                let hits = inner.storage.search(&handle.ctx(), &q).await?;
-                Ok(json!({ "folder": folder.name, "count": hits.len(), "hits": hits }))
+                let max = q.max_results as usize;
+                // One more than asked: tells whether the result was cut.
+                let q = FileSearchQuery { max_results: q.max_results + 1, ..q };
+                let mut hits = inner.storage.search(&handle.ctx(), &q).await?;
+                let truncated = hits.len() > max;
+                hits.truncate(max);
+                Ok(json!({ "folder": folder.name, "count": hits.len(), "truncated": truncated, "hits": hits }))
             }
             FLUSSO_GUIDELINES => {
                 let a: args::GuidelinesArgs = args::parse(raw)?;
@@ -246,6 +303,15 @@ impl Engine {
         }
     }
 
+    /// The key that asked for the action, re-checked now (`None` for actions without a key).
+    fn action_key(&self, action: &Action) -> Result<Option<ApiKey>, ToolError> {
+        action
+            .api_key_id
+            .as_deref()
+            .map(|id| access::key_may_still_execute(&self.inner.store, id, &action.tool))
+            .transpose()
+    }
+
     fn action_account(&self, action: &Action) -> Result<MailAccount, ToolError> {
         let id = match (action.resource_kind, &action.resource_id) {
             (Some(ResourceKind::MailAccount), Some(id)) => id,
@@ -258,6 +324,14 @@ impl Engine {
             .map_err(|_| ToolError::not_found("the mail account of this action no longer exists"))?;
         if !account.enabled {
             return Err(ToolError::denied(format!("the mail account '{}' has been disabled", account.name)));
+        }
+        if let Some(key) = self.action_key(action)?
+            && !key.scopes.mail_accounts.matches(&account.id, &account.tag_ids)
+        {
+            return Err(ToolError::denied(format!(
+                "the API key '{}' may no longer use the mail account '{}'",
+                key.name, account.name
+            )));
         }
         Ok(account)
     }
@@ -275,6 +349,14 @@ impl Engine {
         if !folder.enabled {
             return Err(ToolError::denied(format!("the folder '{}' has been disabled", folder.name)));
         }
+        if let Some(key) = self.action_key(action)?
+            && !key.scopes.folders.matches(&folder.id, &folder.tag_ids)
+        {
+            return Err(ToolError::denied(format!(
+                "the API key '{}' may no longer use the folder '{}'",
+                key.name, folder.name
+            )));
+        }
         if !folder.is_writable() {
             return Err(ToolError::Backend(flusso_core::BackendError::ReadOnly(format!(
                 "the folder '{}' is now read only",
@@ -290,6 +372,8 @@ impl Engine {
         let inner = &self.inner;
         let raw = &action.args;
         let to_json = |v: &dyn erased::Ser| v.to_value();
+        // Every tool below also resolves its account / folder, which re-checks the key's scope.
+        self.action_key(action)?;
         match action.tool.as_str() {
             MAIL_SEND | MAIL_SAVE_DRAFT => {
                 let a: MailComposeArgs = args::parse(raw)?;
@@ -312,7 +396,8 @@ impl Engine {
                     return Err(ToolError::denied(format!("the account '{}' can no longer send", account.name)));
                 }
                 let secret = inner.mail_secret(&account)?;
-                let mail = inner.mail.prepare_reply(&account, &secret, &reply_request(&account, &a)?).await?;
+                let mail =
+                    finalize_reply(inner.mail.prepare_reply(&account, &secret, &reply_request(&account, &a)?).await?);
                 to_json(&inner.mail.send(&account, &secret, &mail).await?)
             }
             MAIL_MOVE => {
@@ -338,6 +423,14 @@ impl Engine {
                 let a: args::MailDeleteArgs = args::parse(raw)?;
                 let account = self.action_account(action)?;
                 let secret = inner.mail_secret(&account)?;
+                // Approved as "move to Trash": never expunge for good instead (e.g. the Trash
+                // folder was renamed / re-detected since the preview).
+                let target = inner.mail.delete_target(&account, &secret, a.folder.trim()).await?;
+                if target.permanent && !approved_as_permanent(action) {
+                    return Err(changed_since_approval(
+                        "the messages would now be deleted permanently, but the approved action moved them to the Trash",
+                    ));
+                }
                 to_json(&inner.mail.delete_messages(&account, &secret, a.folder.trim(), &a.uids).await?)
             }
             FILES_WRITE => {
@@ -345,8 +438,14 @@ impl Engine {
                 let (path, data) = a.decode()?;
                 let folder = self.action_folder(action)?;
                 let handle = inner.folder_handle(&folder)?;
-                let options = WriteOptions { overwrite: a.overwrite, create_parents: a.create_parents };
-                to_json(&inner.storage.write(&handle.ctx(), &path, &data, &options).await?)
+                let ctx = handle.ctx();
+                // The approved diff must still describe the file being replaced.
+                let overwrite = match file_preview(action) {
+                    Some(p) => self.check_write_target(&ctx, &path, p).await?,
+                    None => a.overwrite,
+                };
+                let options = WriteOptions { overwrite, create_parents: a.create_parents };
+                to_json(&inner.storage.write(&ctx, &path, &data, &options).await?)
             }
             FILES_MKDIR => {
                 let a: args::FilesMkdirArgs = args::parse(raw)?;
@@ -361,18 +460,117 @@ impl Engine {
                 let to = args::rel_path(&a.to, false)?;
                 let folder = self.action_folder(action)?;
                 let handle = inner.folder_handle(&folder)?;
-                to_json(&inner.storage.rename(&handle.ctx(), &from, &to, a.overwrite).await?)
+                // Approved without "replaces the destination": never replace something that
+                // appeared there afterwards.
+                let overwrite = a.overwrite && operation_destructive(action).unwrap_or(true);
+                to_json(&inner.storage.rename(&handle.ctx(), &from, &to, overwrite).await?)
             }
             FILES_DELETE => {
                 let a: args::FilesDeleteArgs = args::parse(raw)?;
                 let path = args::rel_path(&a.path, false)?;
                 let folder = self.action_folder(action)?;
                 let handle = inner.folder_handle(&folder)?;
-                inner.storage.delete(&handle.ctx(), &path, a.recursive).await?;
+                let ctx = handle.ctx();
+                // Approved as "delete the file X": refuse if X is now a directory (or vice versa).
+                let approved_dir = if preview_title_is(action, TITLE_DELETE_DIR) {
+                    Some(true)
+                } else if preview_title_is(action, TITLE_DELETE_FILE) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(approved_dir) = approved_dir
+                    && let Some(now) = inner.storage.stat(&ctx, &path).await?
+                    && (now.kind == FileKind::Dir) != approved_dir
+                {
+                    return Err(changed_since_approval(format!(
+                        "'{path}' is now a {} but the approved action deleted a {}",
+                        if approved_dir { "file" } else { "directory" },
+                        if approved_dir { "directory" } else { "file" }
+                    )));
+                }
+                inner.storage.delete(&ctx, &path, a.recursive).await?;
                 Ok(json!({ "deleted": path, "folder": folder.name }))
             }
             other => Err(ToolError::invalid(format!("{other} is not an executive tool"))),
         }
+    }
+
+    /// Checks that the file is still in the state the approved preview showed and returns the
+    /// `overwrite` flag to use: `false` for a creation (a file that appeared since is never
+    /// replaced), `true` for an overwrite of the unchanged file.
+    async fn check_write_target(&self, ctx: &StorageCtx<'_>, path: &str, p: &FilePreview) -> Result<bool, ToolError> {
+        let storage = &self.inner.storage;
+        match p.operation {
+            FilePreviewOp::Create => Ok(false),
+            FilePreviewOp::Overwrite => {
+                let Some(now) = storage.stat(ctx, path).await? else {
+                    return Err(changed_since_approval(format!("'{path}' no longer exists")));
+                };
+                if now.kind == FileKind::Dir {
+                    return Err(changed_since_approval(format!("'{path}' is now a directory")));
+                }
+                let size_changed = matches!((p.old_size, now.size), (Some(a), Some(b)) if a != b);
+                let time_changed = matches!((p.old_modified, now.modified), (Some(a), Some(b)) if a != b);
+                if size_changed || time_changed {
+                    return Err(changed_since_approval(format!("'{path}' was modified after the preview")));
+                }
+                if let Some(expected) = &p.old_sha256 {
+                    let cur = storage.read(ctx, path, DIFF_MAX_BYTES + 1).await?;
+                    if cur.truncated || &sha256_hex(&cur.data) != expected {
+                        return Err(changed_since_approval(format!("'{path}' was modified after the preview")));
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Where a `files_read` part starts in the bytes read from the start of the file: `offset`,
+/// moved forward past UTF-8 continuation bytes (at most 3) so a text part never starts in the
+/// middle of a character. Clamped to the data length.
+fn read_start(data: &[u8], offset: u64) -> usize {
+    let len = data.len();
+    let mut start = usize::try_from(offset).unwrap_or(usize::MAX).min(len);
+    let mut moved = 0;
+    while start < len && moved < 3 && (data[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+        moved += 1;
+    }
+    start
+}
+
+/// The action can no longer run as approved: the user must look at a new preview.
+fn changed_since_approval(what: impl Into<String>) -> ToolError {
+    ToolError::Backend(BackendError::Other(format!(
+        "not executed: {} since it was approved. Ask again to get a new preview",
+        what.into()
+    )))
+}
+
+fn file_preview(action: &Action) -> Option<&FilePreview> {
+    match &action.preview {
+        Some(ActionPreview::File(p)) => Some(p),
+        _ => None,
+    }
+}
+
+fn preview_title_is(action: &Action, title: &str) -> bool {
+    matches!(&action.preview, Some(ActionPreview::Operation(op)) if op.title == title)
+}
+
+/// The approved preview said the deletion is permanent. The title check covers actions queued
+/// before `destructive_permanent` existed.
+fn approved_as_permanent(action: &Action) -> bool {
+    matches!(&action.preview, Some(ActionPreview::Operation(op))
+        if op.destructive_permanent || op.title == TITLE_DELETE_PERMANENT)
+}
+
+fn operation_destructive(action: &Action) -> Option<bool> {
+    match &action.preview {
+        Some(ActionPreview::Operation(op)) => Some(op.destructive),
+        _ => None,
     }
 }
 
@@ -390,5 +588,20 @@ mod erased {
         fn to_value(&self) -> Result<Value, ToolError> {
             serde_json::to_value(self).map_err(|e| ToolError::Core(e.into()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_start;
+
+    #[test]
+    fn read_parts_never_start_inside_a_character() {
+        let data = "aé€b".as_bytes(); // a(1) é(2) €(3) b(1)
+        assert_eq!(read_start(data, 0), 0);
+        assert_eq!(read_start(data, 1), 1);
+        assert_eq!(read_start(data, 2), 3, "inside é");
+        assert_eq!(read_start(data, 4), 6, "inside €");
+        assert_eq!(read_start(data, 99), 7, "past the end");
     }
 }

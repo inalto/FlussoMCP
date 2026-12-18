@@ -345,6 +345,12 @@ export interface RuleFromAction {
   note?: string | null;
 }
 
+/** Result of `action_create_rule`: the new rule and the action as it ended up (it may have failed while running). */
+export interface RuleFromActionResult {
+  rule: AutoRule;
+  action: Action;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Actions (queue)
 // ---------------------------------------------------------------------------------------------
@@ -384,9 +390,11 @@ export interface EmailPreview {
   to: MailAddress[];
   cc: MailAddress[];
   bcc: MailAddress[];
+  /** Reply-To set on the message: replies go there, not to `from`. */
+  reply_to: MailAddress[];
   subject: string;
   body_text: string;
-  /** Sanitized HTML; render in a sandboxed iframe. */
+  /** Exactly the HTML that is sent (sanitized, no remote resources); render in a sandboxed iframe. */
   body_html: string | null;
   attachments: AttachmentPreview[];
   original_subject: string | null;
@@ -404,6 +412,10 @@ export interface FilePreview {
   /** Unified diff (old -> new); null for binaries. */
   diff: string | null;
   truncated: boolean;
+  /** Overwrite only: modification time of the existing file when the preview was made. */
+  old_modified?: Timestamp;
+  /** Overwrite only: SHA-256 (hex) of the existing content, if it was read. */
+  old_sha256?: string;
 }
 
 export interface PreviewField {
@@ -421,6 +433,8 @@ export interface OperationPreview {
   items: string[];
   /** Delete-like: warning style. */
   destructive: boolean;
+  /** Cannot be undone (e.g. emails already in the Trash): strong warning, explicit confirmation. */
+  destructive_permanent: boolean;
 }
 
 export type ActionPreview = EmailPreview | FilePreview | OperationPreview;

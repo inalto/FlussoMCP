@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions of the main window: core IPC and events, clipboard write (copy API keys and snippets), opening http(s) links in the system browser. Dialogs and notifications are used only from Rust.",
+  "description": "Permissions of the main window: core IPC and events, clipboard write (copy API keys and snippets), opening http(s) links in the system browser, notifications (the \"Prova\" button in Settings checks and requests the permission and sends a test notification). Dialogs are used only from Rust.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "opener:default",
-    "clipboard-manager:allow-write-text"
+    "clipboard-manager:allow-write-text",
+    "notification:default"
   ]
 }

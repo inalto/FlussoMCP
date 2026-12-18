@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 
 use crate::conn::ImapIo;
 use crate::error::map_imap;
-use crate::folders::{detect_special_use, find_special, resolve_folder};
+use crate::folders::{detect_special_use, find_special, prefer_attribute_special_uses, resolve_folder};
 use crate::parse::{self, MsgMeta};
 use crate::search::{build_criteria, effective_limit, quote_imap_string, uid_set};
 use crate::utf7;
@@ -54,7 +54,7 @@ fn attr_to_use(a: &NameAttribute<'_>) -> Option<SpecialUse> {
 pub async fn list_folders_basic(s: &mut Imap) -> BackendResult<Vec<MailFolder>> {
     let names: Vec<_> =
         s.list(Some(""), Some("\"*\"")).await.map_err(map_imap)?.try_collect().await.map_err(map_imap)?;
-    let mut out: Vec<MailFolder> = Vec::with_capacity(names.len());
+    let mut found: Vec<(MailFolder, bool)> = Vec::with_capacity(names.len());
     for n in &names {
         if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
             continue;
@@ -63,10 +63,11 @@ pub async fn list_folders_basic(s: &mut Imap) -> BackendResult<Vec<MailFolder>> 
         let delimiter = n.delimiter().map(str::to_string);
         let attrs: Vec<SpecialUse> = n.attributes().iter().filter_map(attr_to_use).collect();
         let special_use = detect_special_use(&name, delimiter.as_deref(), &attrs);
-        out.push(MailFolder { name, delimiter, special_use, total: None, unseen: None });
+        found.push((MailFolder { name, delimiter, special_use, total: None, unseen: None }, !attrs.is_empty()));
     }
-    // Keep only the first folder claiming a unique special use when the names collide
-    // (e.g. a server attribute plus a localized lookalike); attributes win because they come first.
+    // A special use declared by the server (attribute) wins over name look-alikes: those lose
+    // their special use, so `find_special` can never pick a plain folder called e.g. "Bin".
+    let mut out = prefer_attribute_special_uses(found);
     out.sort_by_cached_key(sort_key);
     Ok(out)
 }
@@ -104,6 +105,31 @@ pub async fn list_folders_with_counts(s: &mut Imap) -> BackendResult<Vec<MailFol
 async fn select_raw(s: &mut Imap, name: &str, writable: bool) -> BackendResult<()> {
     let r = if writable { s.select(enc(name)).await } else { s.examine(enc(name)).await };
     r.map(|_| ()).map_err(map_imap)
+}
+
+/// The server's own name for `requested` when it appears in `folders` (exact match, then a
+/// case-insensitive match, then aliases such as `Trash`); otherwise `requested` unchanged.
+/// Used before comparing folder names, since a server may accept `trash` for `Trash` on SELECT.
+pub fn canonical_folder_name(folders: &[MailFolder], requested: &str) -> String {
+    let requested = requested.trim();
+    let requested = if requested.is_empty() { "INBOX" } else { requested };
+    resolve_folder(folders, requested).map_or_else(|| requested.to_string(), |f| f.name.clone())
+}
+
+/// Where a deletion from `requested` goes: `(source, trash)`, both with the server's names.
+/// The deletion is permanent when `source == trash`.
+pub fn delete_target(folders: &[MailFolder], requested: &str) -> BackendResult<(String, String)> {
+    let source = canonical_folder_name(folders, requested);
+    if !source.eq_ignore_ascii_case("INBOX") && !folders.iter().any(|f| f.name == source) {
+        let known: Vec<&str> = folders.iter().map(|f| f.name.as_str()).take(30).collect();
+        return Err(BackendError::NotFound(format!(
+            "folder '{}' does not exist (available: {})",
+            requested.trim(),
+            known.join(", ")
+        )));
+    }
+    let trash = require_special(folders, SpecialUse::Trash, "Trash")?;
+    Ok((source, trash))
 }
 
 /// Selects (or examines, read-only) a folder, resolving case differences and aliases such as
@@ -315,6 +341,9 @@ pub async fn expunge_uids(s: &mut Imap, uids: &[u32], caps: &Capabilities) -> Ba
 }
 
 /// Moves messages of the selected folder (MOVE, or COPY + delete + expunge).
+///
+/// Without MOVE, when the originals cannot be expunged (no UIDPLUS and other messages are
+/// flagged `\Deleted`) an error says exactly what happened instead of reporting a move.
 pub async fn move_uids(s: &mut Imap, uids: &[u32], destination: &str, caps: &Capabilities) -> BackendResult<()> {
     let set = uid_set(uids)?;
     let dest = enc(destination);
@@ -323,7 +352,13 @@ pub async fn move_uids(s: &mut Imap, uids: &[u32], destination: &str, caps: &Cap
     }
     s.uid_copy(&set, &dest).await.map_err(map_imap)?;
     store_flags(s, &set, true, "\\Deleted").await?;
-    expunge_uids(s, uids, caps).await?;
+    if !expunge_uids(s, uids, caps).await? {
+        return Err(BackendError::Other(format!(
+            "the messages were copied to '{destination}' and marked as deleted in the source folder, but they \
+             could not be removed from it: the server lacks UIDPLUS and other messages there are also marked \
+             as deleted"
+        )));
+    }
     Ok(())
 }
 
@@ -343,7 +378,8 @@ pub async fn find_uid_by_message_id(s: &mut Imap, message_id: &str) -> BackendRe
 pub fn require_special(folders: &[MailFolder], usage: SpecialUse, label: &str) -> BackendResult<String> {
     find_special(folders, usage).map(|f| f.name.clone()).ok_or_else(|| {
         BackendError::NotFound(format!(
-            "this account has no {label} folder; create one or pass a folder name explicitly"
+            "no {label} folder was detected on this account: create it, or mark an existing folder as the \
+             {label} folder in the mail server or mail client settings"
         ))
     })
 }

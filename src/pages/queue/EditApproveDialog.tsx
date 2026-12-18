@@ -14,9 +14,12 @@ import {
   bodyKey,
   changedKeys,
   editorKind,
+  hasHtmlBody,
   invalidAddresses,
+  isTransientError,
   isObject,
   textToAddresses,
+  withEditedBody,
   type JsonObject,
 } from "./argsEditing";
 
@@ -60,7 +63,11 @@ export function EditApproveDialog({ action, open, onOpenChange, onConfirm }: Edi
 
   const changes = action ? changedKeys(action.args, args) : [];
   const dirty = changes.length > 0;
-  const invalid = !!jsonError || preview.isError;
+  // Only a rejection of the arguments themselves blocks approval. A preview that could not reach
+  // the mail or file server (timeout, network) says nothing about the edit: the backend checks
+  // the arguments again on approval anyway.
+  const previewUnavailable = preview.isError && isTransientError(preview.error);
+  const invalid = !!jsonError || (preview.isError && !previewUnavailable);
 
   const submit = async () => {
     if (!action || invalid) return;
@@ -164,7 +171,19 @@ export function EditApproveDialog({ action, open, onOpenChange, onConfirm }: Edi
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
               {tab === "preview" ? (
-                preview.isError ? (
+                previewUnavailable ? (
+                  <div role="status" className="flex gap-2.5 rounded-lg border border-pending-border bg-pending-soft px-3.5 py-3 text-base text-pending-fg">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium">{t("edit.previewUnavailable")}</div>
+                      <div className="mt-0.5 text-sm">{t("edit.previewUnavailableHint")}</div>
+                      <div className="mt-0.5 text-sm opacity-80">{errorMessage(preview.error)}</div>
+                      <Button size="sm" className="mt-2" loading={preview.isFetching} onClick={() => void preview.refetch()}>
+                        {t("common.retry")}
+                      </Button>
+                    </div>
+                  </div>
+                ) : preview.isError ? (
                   <div role="alert" className="flex gap-2.5 rounded-lg border border-danger/40 bg-danger-soft px-3.5 py-3 text-base text-danger-fg">
                     <AlertCircle className="mt-0.5 size-4 shrink-0" />
                     <div>
@@ -239,8 +258,14 @@ function EmailEditor({ tool, original, args, onChange }: { tool: string; origina
         </FormField>
       ) : null}
       <FormField label={isReply ? t("edit.replyBody") : t("email.body")} htmlFor="edit-body" hint={isReply ? t("edit.replyHint") : undefined} className="flex-1">
-        <Textarea id="edit-body" rows={14} className="min-h-[240px] flex-1" value={String(args[bKey] ?? "")} onChange={(e) => onChange({ ...args, [bKey]: e.target.value })} />
+        <Textarea id="edit-body" rows={14} className="min-h-[240px] flex-1" value={String(args[bKey] ?? "")} onChange={(e) => onChange(withEditedBody(original, args, bKey, e.target.value))} />
       </FormField>
+      {hasHtmlBody(original) ? (
+        <p role="note" className="flex gap-2 rounded-lg bg-pending-soft px-3 py-2.5 text-sm text-pending-fg">
+          <AlertCircle className="mt-0.5 size-4 shrink-0" />
+          {hasHtmlBody(args) ? t("edit.htmlBody") : t("edit.htmlDropped")}
+        </p>
+      ) : null}
     </>
   );
 }

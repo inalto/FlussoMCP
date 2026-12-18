@@ -364,3 +364,27 @@ async fn connection_test_reports_quota() {
     assert!(report.details.iter().any(|d| d == "Spazio libero: 1,0 GB"), "{:?}", report.details);
     assert!(report.details.iter().any(|d| d == "Percorso: /remote.php/dav/files/mario/Docs"), "{:?}", report.details);
 }
+
+#[tokio::test]
+async fn case_only_rename_never_replaces_a_different_directory() {
+    let server = MockServer::start().await;
+    // case-sensitive server: "reports" (file) and "Reports" (folder) are two items
+    mock_propfind(
+        &server,
+        &format!("{BASE}/reports"),
+        "0",
+        multistatus(&[response(&format!("{BASE}/reports"), false, Some(3))]),
+    )
+    .await;
+    mock_propfind(
+        &server,
+        &format!("{BASE}/Reports"),
+        "0",
+        multistatus(&[response(&format!("{BASE}/Reports/"), true, None)]),
+    )
+    .await;
+    Mock::given(method("MOVE")).respond_with(ResponseTemplate::new(201)).expect(0).mount(&server).await;
+    let folder = dav_folder(&server, FolderAccess::ReadWrite);
+    let err = FilesBackend::new().rename(&ctx(&folder), "reports", "Reports", true).await.unwrap_err();
+    assert_eq!(err.code(), "already_exists", "{err}");
+}

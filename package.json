@@ -10,6 +10,7 @@
     "lint": "eslint .",
     "tauri": "tauri",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "test": "node --test \"src/**/*.test.ts\"",
     "check:contract": "node scripts/check-contract.mjs target/contract.json"
   },
   "dependencies": {

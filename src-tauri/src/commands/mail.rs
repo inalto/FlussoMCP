@@ -79,7 +79,7 @@ pub async fn mail_account_delete(state: State<'_, AppState>, id: String) -> CmdR
 pub async fn mail_account_test(state: State<'_, AppState>, id: String) -> CmdResult<ConnectionTestResult> {
     let core = state.core()?;
     let account = core.store.get_mail_account(&id)?;
-    Ok(core.engine.test_mail_account(&account, None).await)
+    Ok(crate::error::localize_test(core.engine.test_mail_account(&account, None).await))
 }
 
 /// Tests unsaved settings (wizard). Without `password`, the stored password of `account_id`
@@ -113,7 +113,7 @@ pub async fn mail_account_test_settings(
             error_code: Some("secret".into()),
         });
     };
-    Ok(core.engine.test_mail_account(&account, Some(secret.as_str())).await)
+    Ok(crate::error::localize_test(core.engine.test_mail_account(&account, Some(secret.as_str())).await))
 }
 
 #[cfg(test)]

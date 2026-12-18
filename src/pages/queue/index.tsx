@@ -17,7 +17,8 @@ import {
 } from "@/lib/api/hooks";
 import type { Action, ActionFilter, ActionStatus } from "@/lib/api/types";
 import { BrandMark } from "@/components/shell/brand";
-import { Button, EmptyState, ErrorState, KbdCombo, SearchInput, Select, Tabs } from "@/components/ui";
+import { Button, ConfirmDialog, EmptyState, ErrorState, KbdCombo, SearchInput, Select, Tabs } from "@/components/ui";
+import { isPermanentDelete } from "@/lib/rules";
 import { ActionList, ActionListSkeleton, BulkBar } from "./ActionList";
 import { ActionDetail, ActionDetailSkeleton } from "./ActionDetail";
 import { AutoApproveBanner, AutoApproveControl, PauseButton, PausedBanner } from "./QueueHeader";
@@ -49,6 +50,8 @@ export default function QueuePage() {
   const [rejectFor, setRejectFor] = useState<string[] | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [ruleOpen, setRuleOpen] = useState(false);
+  // Closing keeps the last content (open: false) so the text stays stable while it animates out.
+  const [permanentAsk, setPermanentAsk] = useState<{ open: boolean; ids: string[]; summary: string | null; count?: number } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Links like #/queue?tab=history&id=… (from toasts) drive the view.
@@ -124,11 +127,17 @@ export default function QueuePage() {
     return (after ?? before)?.id ?? null;
   };
 
+  const approveNow = (action: Action) => {
+    const next = nextPendingAfter(action.id);
+    qa.approve(action);
+    if (next) setFocusedId(next);
+  };
+
+  // Permanent deletions (no trash, no undo) always go through an explicit confirmation.
   const approveFocused = () => {
     if (!canAct(focused)) return;
-    const next = nextPendingAfter(focused.id);
-    qa.approve(focused);
-    if (next) setFocusedId(next);
+    if (isPermanentDelete(focused)) setPermanentAsk({ open: true, ids: [focused.id], summary: focused.summary });
+    else approveNow(focused);
   };
 
   const toggleCheck = (id: string) =>
@@ -139,11 +148,17 @@ export default function QueuePage() {
       return n;
     });
 
+  const approveIds = (ids: string[]) => {
+    qa.approveMany(ids);
+    setChecked(new Set());
+  };
+
   const approveChecked = () => {
     const ids = [...checked];
     if (ids.length === 0) return;
-    qa.approveMany(ids);
-    setChecked(new Set());
+    const permanent = items.filter((a) => checked.has(a.id) && isPermanentDelete(a));
+    if (permanent.length > 0) setPermanentAsk({ open: true, ids, summary: null, count: permanent.length });
+    else approveIds(ids);
   };
 
   const switchTab = (v: QueueTab) => {
@@ -347,6 +362,28 @@ export default function QueuePage() {
           const next = nextPendingAfter(focused.id);
           await qa.editAndApprove(focused, args, note);
           if (next) setFocusedId(next);
+        }}
+      />
+      <ConfirmDialog
+        open={!!permanentAsk?.open}
+        onOpenChange={(v) => !v && setPermanentAsk((p) => p && { ...p, open: false })}
+        title={t("operation.permanentConfirmTitle")}
+        description={
+          permanentAsk?.summary
+            ? t("operation.permanentConfirmBody", { summary: permanentAsk.summary })
+            : t("operation.permanentConfirmMany", { count: permanentAsk?.count ?? 0 })
+        }
+        confirmLabel={permanentAsk?.summary ? t("operation.permanentApprove") : t("operation.permanentApproveMany")}
+        onConfirm={() => {
+          const pick = permanentAsk;
+          setPermanentAsk((p) => p && { ...p, open: false });
+          if (!pick?.open) return;
+          if (pick.summary !== null && pick.ids.length === 1) {
+            const action = items.find((a) => a.id === pick.ids[0]) ?? (focused?.id === pick.ids[0] ? focused : null);
+            if (canAct(action)) approveNow(action);
+          } else {
+            approveIds(pick.ids);
+          }
         }}
       />
       <RuleDialog
