@@ -276,4 +276,4 @@ Dettagli di architettura e modello dati: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Licenza
 
-Distribuito con licenza MIT. Copyright (c) 2026 Alain Martini. Vedi [`LICENSE`](LICENSE).
+Creato da Martini Multimedia s.a.s., autore Alain Martini. Distribuito con licenza MIT. Copyright (c) 2026 Alain Martini. Vedi [`LICENSE`](LICENSE).

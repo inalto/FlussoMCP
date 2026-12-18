@@ -224,6 +224,8 @@ const it = {
   linkRepo: "Codice sorgente",
   linkIssues: "Segnala un problema",
   linkReleases: "Novità e versioni",
+  madeBy: "Creato da",
+  author: "Autore",
   aboutNote: "FlussoMCP tiene tutto sul tuo computer: nulla viene inviato a servizi esterni. L'unico contatto è con GitHub, per controllare se c'è una nuova versione (si può spegnere in «Aggiornamenti»).",
 };
 
@@ -442,6 +444,8 @@ const en: typeof it = {
   linkRepo: "Source code",
   linkIssues: "Report a problem",
   linkReleases: "News and releases",
+  madeBy: "Made by",
+  author: "Author",
   aboutNote: "FlussoMCP keeps everything on your computer: nothing is sent to outside services. The only contact is with GitHub, to check for a new version (you can turn it off in “Updates”).",
 };
 

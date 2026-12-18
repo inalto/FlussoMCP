@@ -35,7 +35,8 @@
     "category": "Productivity",
     "shortDescription": "Coda di approvazione per le azioni di una IA via MCP",
     "longDescription": "FlussoMCP espone email e cartelle a un assistente IA tramite MCP e mette ogni azione esecutiva in una coda di approvazione.",
-    "copyright": "MIT",
+    "publisher": "Martini Multimedia s.a.s.",
+    "copyright": "© 2026 Martini Multimedia s.a.s. Autore: Alain Martini. Licenza MIT.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

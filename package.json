@@ -1,6 +1,9 @@
 {
   "name": "flusso-mcp",
   "private": true,
+  "author": "Alain Martini",
+  "contributors": ["Martini Multimedia s.a.s."],
+  "license": "MIT",
   "version": "0.2.0",
   "type": "module",
   "scripts": {

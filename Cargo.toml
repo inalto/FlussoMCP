@@ -14,7 +14,7 @@ members = [
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-authors = ["FlussoMCP contributors"]
+authors = ["Alain Martini"]
 repository = "https://github.com/inalto/FlussoMCP"
 rust-version = "1.95"
 

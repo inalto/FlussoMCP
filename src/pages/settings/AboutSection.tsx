@@ -36,6 +36,10 @@ export function AboutSection() {
               <p className="text-sm text-fg-subtle">
                 {lt("version")} <span className="tabular text-fg-muted">{data.version}</span> · {data.os} · {data.arch}
               </p>
+              <p className="mt-0.5 text-sm text-fg-subtle">
+                {lt("madeBy")} <span className="text-fg-muted">Martini Multimedia s.a.s.</span> · {lt("author")}{" "}
+                <span className="text-fg-muted">Alain Martini</span>
+              </p>
             </div>
           </div>
           <PathRow label={lt("dataFolder")} value={data.data_dir} action={<OpenFolder />} />
