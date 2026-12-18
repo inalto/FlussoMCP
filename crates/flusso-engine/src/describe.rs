@@ -1,7 +1,7 @@
 //! Short human descriptions (Italian, for the activity log and the queue) built only from safe
 //! argument fields: bodies, file contents and anything secret never end up here.
 
-use flusso_core::models::DecidedBy;
+use flusso_core::models::{Action, DecidedBy};
 use serde_json::Value;
 
 use crate::catalog::names::*;
@@ -89,6 +89,10 @@ pub fn call_summary(tool: &str, args: &Value) -> String {
         FILES_MKDIR => format!("Creazione cartella {}", folder_and_path(args, "path")),
         FILES_MOVE => format!("Spostamento {} → {}", folder_and_path(args, "from"), short(args, "to", 100)),
         FILES_DELETE => format!("Eliminazione {}", folder_and_path(args, "path")),
+        TELEGRAM_LIST_CHATS => "Elenco chat Telegram".to_owned(),
+        TELEGRAM_READ_MESSAGES => format!("Lettura messaggi Telegram di {}", short(args, "chat", 60)),
+        // Never the text: summaries end up in the activity log.
+        TELEGRAM_SEND_MESSAGE => format!("Invio messaggio Telegram a {}", short(args, "chat", 60)),
         FLUSSO_GUIDELINES => "Lettura linee guida".to_owned(),
         FLUSSO_ACTION_STATUS => format!("Stato dell'azione {}", short(args, "action_id", 40)),
         FLUSSO_PENDING_ACTIONS => "Elenco azioni in attesa".to_owned(),
@@ -106,6 +110,16 @@ pub fn decided_by_label(d: &DecidedBy) -> &'static str {
         DecidedBy::Rule(_) => "regola automatica",
         DecidedBy::Key => "chiave con auto-approvazione",
         DecidedBy::System => "sistema",
+        DecidedBy::Telegram(_) => "Telegram",
+    }
+}
+
+/// Who approved an action, for the activity log: «Mario via Telegram», «utente», ...
+pub fn approver_label(action: &Action) -> String {
+    match (&action.decided_by, action.decided_by_name.as_deref()) {
+        (Some(DecidedBy::Telegram(_)), Some(name)) => format!("{} via Telegram", truncate(name, 64)),
+        (Some(d), _) => decided_by_label(d).to_owned(),
+        (None, _) => "utente".to_owned(),
     }
 }
 
@@ -140,6 +154,8 @@ mod tests {
         assert_eq!(s, "Scrittura file Docs/a.txt");
         let s = call_summary(MAIL_SEND, &json!({"account": "Lavoro", "subject": "Ciao", "body": "secret body"}));
         assert!(!s.contains("secret"));
+        let s = call_summary(TELEGRAM_SEND_MESSAGE, &json!({"chat": "Famiglia", "text": "secret text"}));
+        assert_eq!(s, "Invio messaggio Telegram a Famiglia");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1,5 KB");
         assert_eq!(truncate_text("abcdef", 3), ("abc\n…".to_owned(), true));

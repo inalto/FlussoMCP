@@ -8,11 +8,11 @@ use std::time::Duration;
 use flusso_core::backend::{FileKind, MailSummary, OutgoingMail, ReplyRequest};
 use flusso_core::models::{
     ActionPreview, ApiKey, EmailPreview, EmailPreviewMode, FilePreview, FilePreviewOp, Folder, MailAccount,
-    MailAddress, OperationPreview, PreviewField, ResourceKind,
+    MailAddress, OperationPreview, PreviewField, ResourceKind, TelegramChat, TelegramPreview, TelegramReplyRef,
 };
 use serde_json::Value;
 
-use crate::access::{resolve_account, resolve_folder};
+use crate::access::{resolve_account, resolve_chat, resolve_folder};
 use crate::args::{self, MailComposeArgs, MailReplyArgs, ReplyModeArg};
 use crate::catalog::names::*;
 use crate::describe::{count_label, human_size, truncate};
@@ -56,6 +56,28 @@ fn account_ref(a: &MailAccount) -> ResourceRef {
 
 fn folder_ref(f: &Folder) -> ResourceRef {
     ResourceRef { kind: ResourceKind::Folder, id: f.id.clone(), label: f.name.clone() }
+}
+
+fn chat_ref(c: &TelegramChat) -> ResourceRef {
+    ResourceRef { kind: ResourceKind::TelegramChat, id: c.id.clone(), label: c.title.clone() }
+}
+
+/// Characters of the replied-to message shown in the preview.
+const REPLY_EXCERPT_CHARS: usize = 160;
+
+/// The text that is actually sent for a `telegram_send_message`. In the private chat of an
+/// approver, where the bot also writes its own control messages, the assistant's text is
+/// introduced by a fixed line so it can never pass for a message of FlussoMCP itself.
+pub fn telegram_outgoing_text(chat: &TelegramChat, key_name: &str, text: &str, english: bool) -> String {
+    if !chat.is_approver {
+        return text.to_owned();
+    }
+    let key = truncate(key_name, 40);
+    if english {
+        format!("Message from the assistant (key \"{key}\"):\n{text}")
+    } else {
+        format!("Messaggio dell'assistente (chiave «{key}»):\n{text}")
+    }
 }
 
 fn field(label: &str, value: impl Into<String>, mono: bool) -> PreviewField {
@@ -164,14 +186,25 @@ pub fn reply_request(account: &MailAccount, a: &MailReplyArgs) -> Result<ReplyRe
     })
 }
 
-fn first_recipient(list: &[MailAddress]) -> String {
-    match list {
-        [] => "nessun destinatario".into(),
-        [one] => one.name.clone().unwrap_or_else(|| one.email.clone()),
-        [one, rest @ ..] => {
-            format!("{} e altri {}", one.name.clone().unwrap_or_else(|| one.email.clone()), rest.len())
-        }
+/// «mario@example.com e altri 9 (1 in Cc, 1 in Ccn)»: the first recipient and how many more,
+/// counting every address the message goes to. Copies are part of the count on purpose: a
+/// summary that only looked at `To` would hide a blind copy from whoever approves.
+fn recipients_label(to: &[MailAddress], cc: &[MailAddress], bcc: &[MailAddress]) -> String {
+    let Some(first) = to.iter().chain(cc).chain(bcc).next() else { return "nessun destinatario".into() };
+    let mut out = first.name.clone().unwrap_or_else(|| first.email.clone());
+    let others = to.len() + cc.len() + bcc.len() - 1;
+    if others > 0 {
+        out.push_str(&format!(" e altri {others}"));
     }
+    let copies: Vec<String> = [(cc.len(), "Cc"), (bcc.len(), "Ccn")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} in {label}"))
+        .collect();
+    if !copies.is_empty() {
+        out.push_str(&format!(" ({})", copies.join(", ")));
+    }
+    out
 }
 
 fn email_preview(
@@ -287,7 +320,11 @@ impl Inner {
                 }
                 let mail = compose_outgoing(&account, &a)?;
                 let summary = if send {
-                    format!("Invia email a {} — «{}»", first_recipient(&mail.to), truncate(&mail.subject, 80))
+                    format!(
+                        "Invia email a {} — «{}»",
+                        recipients_label(&mail.to, &mail.cc, &mail.bcc),
+                        truncate(&mail.subject, 80)
+                    )
                 } else {
                     format!("Salva bozza «{}» in {}", truncate(&mail.subject, 80), account.name)
                 };
@@ -324,7 +361,11 @@ impl Inner {
                     ReplyModeArg::ReplyAll => (EmailPreviewMode::ReplyAll, "Rispondi a tutti:"),
                     ReplyModeArg::Forward => (EmailPreviewMode::Forward, "Inoltra a"),
                 };
-                let summary = format!("{verb} {} — «{}»", first_recipient(&mail.to), truncate(&mail.subject, 80));
+                let summary = format!(
+                    "{verb} {} — «{}»",
+                    recipients_label(&mail.to, &mail.cc, &mail.bcc),
+                    truncate(&mail.subject, 80)
+                );
                 Ok(Prepared {
                     summary: truncate(&summary, 200),
                     preview: Some(ActionPreview::Email(email_preview(&account, &mail, mode, Some(original)))),
@@ -609,6 +650,66 @@ impl Inner {
                         destructive_permanent: false,
                     })),
                     resource: Some(folder_ref(&folder)),
+                })
+            }
+            TELEGRAM_SEND_MESSAGE => {
+                let a: args::TelegramSendArgs = args::parse(raw)?;
+                a.validate()?;
+                let chat = resolve_chat(&self.store, key, &a.chat)?;
+                if !key.scopes.telegram.send {
+                    return Err(ToolError::denied("this API key may not send Telegram messages"));
+                }
+                if !chat.bot_present {
+                    return Err(ToolError::denied(format!(
+                        "the bot cannot write to the chat '{}' (it was removed or blocked there)",
+                        chat.title
+                    )));
+                }
+                let reply_to = match a.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(id) => {
+                        let m =
+                            self.store.get_telegram_message(id).ok().filter(|m| m.chat_id == chat.id).ok_or_else(
+                                || ToolError::not_found(format!("message '{id}' not found in this chat")),
+                            )?;
+                        Some(TelegramReplyRef {
+                            sender: m.sender_name,
+                            excerpt: truncate(&m.text, REPLY_EXCERPT_CHARS),
+                        })
+                    }
+                    None => None,
+                };
+                let english = self.store.get_settings()?.ui.language == flusso_core::models::Language::En;
+                let text = telegram_outgoing_text(&chat, &key.name, &a.text, english);
+                // The introduction added in an approver's chat counts too.
+                if flusso_core::telegram::tg_text_len(&text) > flusso_core::telegram::TG_MAX_TEXT_CHARS {
+                    return Err(ToolError::invalid(
+                        "text is too long for this chat: a Telegram message holds at most 4096 UTF-16 code units \
+                         (an emoji counts as 2)",
+                    ));
+                }
+                let chars = text.chars().count();
+                // Two allowed chats with the same name are told apart by their Telegram id.
+                let title = truncate(&chat.title, 64);
+                let twin = self.store.list_telegram_chats()?.iter().any(|c| {
+                    c.id != chat.id
+                        && c.access == flusso_core::models::TelegramChatAccess::Allowed
+                        && c.title.to_lowercase() == chat.title.to_lowercase()
+                });
+                let whom = if twin { format!("«{title}» [id {}]", chat.tg_chat_id) } else { format!("«{title}»") };
+                Ok(Prepared {
+                    // Never the text: the summary ends up in the activity log.
+                    summary: truncate(&format!("Invia messaggio Telegram a {whom} ({chars} caratteri)"), 200),
+                    preview: Some(ActionPreview::Telegram(TelegramPreview {
+                        chat_id: chat.id.clone(),
+                        chat_title: chat.title.clone(),
+                        chat_kind: chat.kind,
+                        chat_username: chat.username.clone(),
+                        chat_tg_id: chat.tg_chat_id,
+                        text,
+                        reply_to,
+                        silent: a.silent,
+                    })),
+                    resource: Some(chat_ref(&chat)),
                 })
             }
             other => Err(ToolError::invalid(format!("{other} is not an executive tool"))),

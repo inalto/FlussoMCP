@@ -39,12 +39,21 @@ import type {
   Tag,
   TagTargetKind,
   TagWithUsage,
+  TelegramApprover,
+  TelegramChat,
+  TelegramConnection,
+  TelegramLink,
+  TelegramMessage,
+  TelegramStatus,
   ToolInfo,
   UpdateStatus,
 } from "./types";
 import {
   ACC_WORK,
   OLD_FILES,
+  TG_BOT,
+  TG_CHAT_FAMILY,
+  TG_CHAT_SITE,
   emailPreview,
   incomingAction,
   iso,
@@ -59,7 +68,13 @@ import {
   seedMailAccounts,
   seedSettings,
   seedTags,
+  seedTelegramActions,
+  seedTelegramActivity,
+  seedTelegramApprovers,
+  seedTelegramChats,
+  seedTelegramMessages,
   seedTools,
+  telegramSummary,
   unifiedDiff,
 } from "./mockData";
 
@@ -85,21 +100,34 @@ interface MockState {
   incomingIndex: number;
 }
 
+/** `?telegram=<scenario>` (see the simulated bot at the end of this file). */
+const telegramScenario: string = (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("telegram")) || "ready";
+/** Scenarios that start without a bot: nothing about Telegram is in the queue or in the log. */
+const telegramBlank = telegramScenario === "empty";
+
 function createState(): MockState {
-  const actions = seedActions();
+  const telegramActions = telegramBlank ? [] : seedTelegramActions();
+  const actions = [...seedActions(), ...telegramActions];
   const now = Date.now();
+  const settings = seedSettings();
+  if (telegramScenario === "disabled" || telegramScenario === "review") settings.telegram.enabled = false;
+  const apiKeys = seedApiKeys();
+  if (telegramBlank) for (const k of apiKeys) k.scopes.telegram = { chats: { mode: "none" }, read: false, send: false };
   return {
-    settings: seedSettings(),
+    settings,
     tags: seedTags(),
     mailAccounts: seedMailAccounts(),
     categories: seedCategories(),
     folders: seedFolders(),
-    apiKeys: seedApiKeys(),
+    apiKeys,
     tools: seedTools(),
     rules: seedAutoRules(),
     guidelines: seedGuidelines(),
     actions,
-    activity: seedActivity(actions),
+    // Actions decided from Telegram get their own rows (with origin and actor), not the generic ones.
+    activity: [...seedActivity(actions.filter((a) => !a.decided_by?.startsWith("telegram:"))), ...(telegramBlank ? [] : seedTelegramActivity(telegramActions))].sort((x, y) =>
+      y.ts.localeCompare(x.ts),
+    ),
     backups: [0, 1, 2, 3].map((d) => {
       const at = new Date(now - d * 86_400_000 - 3_600_000 * 9);
       const stamp = at.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
@@ -195,8 +223,8 @@ function serverStatus(): ServerStatus {
   };
 }
 
-function logActivity(entry: Omit<ActivityEntry, "id" | "ts">): void {
-  const full: ActivityEntry = { id: mockId(), ts: nowIso(), ...entry };
+function logActivity(entry: Omit<ActivityEntry, "id" | "ts" | "origin" | "actor"> & Partial<Pick<ActivityEntry, "origin" | "actor">>): void {
+  const full: ActivityEntry = { id: mockId(), ts: nowIso(), origin: null, actor: null, ...entry };
   state.activity.unshift(full);
   emit("activity-added", full);
 }
@@ -281,6 +309,20 @@ function buildPreview(action: Action, args: JsonValue): { summary: string; previ
       },
     };
   }
+  if (tool === "telegram_send_message") {
+    const text = str(a.text);
+    if (!text.trim()) fail("invalid_input", "Il testo del messaggio non può essere vuoto");
+    // Like Telegram: UTF-16 code units (an emoji counts two), which is what `length` counts.
+    if (text.length > 4096) fail("invalid_input", "Il testo supera i 4096 caratteri ammessi da Telegram (le emoji contano doppio)");
+    const prev = action.preview?.type === "telegram" ? action.preview : null;
+    const wanted = str(a.chat).trim().toLowerCase();
+    const chat = tg.chats.find((c) => c.access === "allowed" && (c.id === wanted || c.title.toLowerCase() === wanted));
+    if (!chat) fail("not_found", `Nessuna chat autorizzata corrisponde a «${str(a.chat)}»`);
+    return {
+      summary: telegramSummary(chat.title, text),
+      preview: { type: "telegram", chat_id: chat.id, chat_title: chat.title, chat_kind: chat.kind, chat_username: chat.username, chat_tg_id: chat.tg_chat_id, text, reply_to: prev?.chat_id === chat.id ? prev.reply_to : null, silent: a.silent === true },
+    };
+  }
   // Operations: keep the previous preview, refresh the visible fields from the args.
   const prev = action.preview?.type === "operation" ? clone(action.preview) : null;
   if (prev) {
@@ -323,13 +365,15 @@ function resultFor(action: Action): { ok: true; result: JsonValue } | { ok: fals
       return { ok: true, result: { from: a.from ?? null, to: a.to ?? null } };
     case "files_delete":
       return { ok: true, result: { deleted: a.path ?? null, recursive: a.recursive ?? false } };
+    case "telegram_send_message":
+      return sendTelegramMessage(action);
     default:
       return { ok: true, result: { ok: true } };
   }
 }
 
 /** pending -> approved -> executing -> done/failed, with events along the way. */
-async function decideAndExecute(action: Action, decidedBy: Action["decided_by"], note: string | null): Promise<Action> {
+async function decideAndExecute(action: Action, decidedBy: Action["decided_by"], note: string | null, approverName: string | null = null): Promise<Action> {
   // Like the engine's approval hold: nothing starts executing while an update installs.
   if (isUpdateBusy()) fail("conflict", "È in corso l'installazione di un aggiornamento: le approvazioni sono sospese fino al riavvio dell'app.");
   if (action.status !== "pending") fail("conflict", "L'azione non è più in attesa");
@@ -337,6 +381,7 @@ async function decideAndExecute(action: Action, decidedBy: Action["decided_by"],
   action.status = "approved";
   action.decided_at = nowIso();
   action.decided_by = decidedBy;
+  action.decided_by_name = approverName;
   action.decision_note = note;
   emitQueue();
   await sleep(150);
@@ -359,11 +404,14 @@ async function decideAndExecute(action: Action, decidedBy: Action["decided_by"],
     api_key_name: action.api_key_name,
     kind: "execute",
     tool: action.tool,
-    summary: action.summary,
+    // Like the engine: a decision taken from Telegram says who took it.
+    summary: approverName ? `${outcome.ok ? "Eseguita" : "Fallita"}: ${action.summary} (approvata da ${approverName} via Telegram)` : action.summary,
     ok: outcome.ok,
     error: outcome.ok ? null : outcome.error,
     duration_ms: Date.now() - started,
     action_id: action.id,
+    origin: approverName ? "telegram" : null,
+    actor: approverName,
   });
   return clone(action);
 }
@@ -381,7 +429,8 @@ function tagUsage(tag: Tag): TagWithUsage {
   const mail = state.mailAccounts.filter((t) => t.tag_ids.includes(tag.id)).length;
   const folders = state.folders.filter((t) => t.tag_ids.includes(tag.id)).length;
   const guidelines = state.guidelines.filter((t) => t.tag_ids.includes(tag.id)).length;
-  return { ...tag, usage: { tools, mail_accounts: mail, folders, guidelines, total: tools + mail + folders + guidelines } };
+  const chats = tg.chats.filter((t) => t.tag_ids.includes(tag.id)).length;
+  return { ...tag, usage: { tools, mail_accounts: mail, folders, guidelines, telegram_chats: chats, total: tools + mail + folders + guidelines + chats } };
 }
 
 function validateTagName(name: string, exceptId?: string): string {
@@ -454,6 +503,7 @@ function cancelPendingOfKey(keyId: string): void {
 
 const IMPORT_SECURITY_WARNINGS = [
   "ATTENZIONE: la chiave API «Claude Desktop» può chiedere azioni esecutive (invio email, scrittura e cancellazione di file). Chi conosce questa chiave può usarla: importala solo se l'hai creata tu",
+  "ATTENZIONE: la chiave API «Claude Desktop» ha permessi Telegram (lettura e invio) sulle chat che autorizzi",
   "ATTENZIONE: regola automatica: «mail_save_draft» richiesto da qualunque chiave su qualunque risorsa verrà approvato ed eseguito senza chiedere",
 ];
 
@@ -468,6 +518,7 @@ const emptyCounts = (): ImportCounts => ({
   auto_rules: 0,
   guidelines: 0,
   secrets: 0,
+  telegram_chats: 0,
 });
 
 function currentCounts(): ImportCounts {
@@ -482,6 +533,7 @@ function currentCounts(): ImportCounts {
     tool_settings: state.tools.length,
     auto_rules: state.rules.length,
     guidelines: state.guidelines.length,
+    telegram_chats: tg.chats.filter((c) => c.access !== "pending").length,
   };
 }
 
@@ -891,6 +943,7 @@ const handlers = {
     state.mailAccounts.forEach(strip);
     state.folders.forEach(strip);
     state.guidelines.forEach(strip);
+    tg.chats.forEach(strip);
     return null;
   },
   tags_set_for_target: ({ target_kind, target_id, tag_ids }) => {
@@ -900,6 +953,7 @@ const handlers = {
       mail_account: state.mailAccounts,
       folder: state.folders,
       guideline: state.guidelines,
+      telegram_chat: tg.chats,
     };
     const target = targets[target_kind].find((x) => (target_kind === "tool" ? x.name === target_id : x.id === target_id));
     if (!target) fail("not_found", "Elemento non trovato");
@@ -986,6 +1040,13 @@ const handlers = {
       if (patch.updates_auto_check && !s.updates.auto_check) window.setTimeout(() => void runUpdateCheck("auto"), 2_000);
       s.updates.auto_check = patch.updates_auto_check;
     }
+    if (patch.telegram_detail != null) s.telegram.detail = patch.telegram_detail;
+    if (patch.telegram_notify_updates != null) s.telegram.notify_updates = patch.telegram_notify_updates;
+    if (patch.telegram_retention_days != null) s.telegram.retention_days = range(patch.telegram_retention_days, 1, 365, "Giorni di conservazione");
+    if (patch.telegram_enabled != null && patch.telegram_enabled !== s.telegram.enabled) {
+      s.telegram.enabled = patch.telegram_enabled;
+      refreshTelegram();
+    }
     emit("settings-changed", s);
     return clone(s);
   },
@@ -1009,7 +1070,16 @@ const handlers = {
         ],
         has_secrets: true,
         // Same wording as flusso-core (config.rs): security warnings start with "ATTENZIONE:".
-        warnings: IMPORT_SECURITY_WARNINGS,
+        warnings: [
+          ...IMPORT_SECURITY_WARNINGS,
+          ...(tg.chats.length ? ["Le chat Telegram del file arrivano come «nuove»: l'IA non le vede finché non le autorizzi di nuovo nella pagina Telegram."] : []),
+          // The file has passwords and this installation has no bot yet: one of them may be a bot token.
+          ...(tg.bot
+            ? []
+            : [
+                "ATTENZIONE: se tra le password del file c'è il token di un bot Telegram, viene importato (a bot spento). Chiunque abbia questo file e la sua passphrase può usare quel bot: leggere i messaggi che riceve e scrivere a suo nome. Se il file è passato da altre mani, rigenera il token da BotFather (/revoke) prima di riaccendere il bot.",
+              ]),
+        ],
       },
     };
   },
@@ -1087,6 +1157,117 @@ const handlers = {
     return clone(update.status);
   },
   update_dismiss: () => clone(update.status),
+
+  // ------------------------------------------------------------------ Telegram (simulated bot: see below)
+  telegram_status: () => telegramStatus(),
+  telegram_connect: async ({ token }) => {
+    const value = token.trim();
+    if (!/^\d{5,20}:[A-Za-z0-9_-]{30,}$/.test(value)) fail("invalid_input", "Questo non sembra il token di un bot Telegram: copialo per intero da BotFather.");
+    await sleep(900 + Math.random() * 500);
+    const botId = value.slice(0, value.indexOf(":"));
+    if (/^0+$/.test(botId)) fail("auth_failed", "Telegram non accetta questo token: copialo di nuovo per intero da BotFather.");
+    if (/^1+$/.test(botId)) fail("network", "Telegram non è raggiungibile: controlla la connessione e riprova.");
+    if (/^2+$/.test(botId)) fail("conflict", "Questo bot è collegato a un altro servizio (webhook). Usa un bot dedicato a FlussoMCP.");
+    if (tg.bot && /^9+$/.test(botId)) fail("conflict", "Il token appartiene a un altro bot. Per cambiare bot scollega prima quello attuale.");
+    const first = !tg.bot;
+    tg.bot ??= clone(TG_BOT);
+    // A token that Telegram accepts ends whatever was wrong with the old one.
+    tg.fault = null;
+    window.clearTimeout(tg.retryTimer);
+    tg.connection = state.settings.telegram.enabled ? { state: "online", since: nowIso() } : { state: "disabled" };
+    if (first) logActivity({ api_key_id: null, api_key_name: null, kind: "system", tool: null, summary: `Bot Telegram collegato: @${tg.bot.username}`, ok: true, error: null, duration_ms: null, action_id: null });
+    emitTelegram();
+    return telegramStatus();
+  },
+  telegram_disconnect: async () => {
+    await sleep(500);
+    if (tg.bot) logActivity({ api_key_id: null, api_key_name: null, kind: "system", tool: null, summary: "Bot Telegram scollegato", ok: true, error: null, duration_ms: null, action_id: null });
+    const chatIds = new Set(tg.chats.map((c) => c.id));
+    window.clearTimeout(tg.linkTimer);
+    window.clearTimeout(tg.retryTimer);
+    Object.assign(tg, { connection: { state: "not_configured" }, bot: null, fault: null, link: null, linkFailure: null, needsReview: false, approvers: [], chats: [], messages: [] });
+    state.rules = state.rules.filter((r) => r.resource_kind !== "telegram_chat");
+    for (const key of state.apiKeys) {
+      const sel = key.scopes.telegram.chats;
+      if (sel.mode === "only") sel.ids = sel.ids.filter((id) => !chatIds.has(id));
+    }
+    emitTelegram();
+    return telegramStatus();
+  },
+  telegram_test: async (): Promise<ConnectionTestResult> => {
+    if (!tg.bot) return { ok: false, message: "Nessun bot configurato.", latency_ms: null, details: [], error_code: "not_found" };
+    const state_ = tg.connection.state;
+    if (state_ === "unauthorized") return fakeTest(false, "", "Telegram non accetta il token del bot.", [], "auth_failed");
+    if (state_ === "offline") return fakeTest(false, "", "Telegram non è raggiungibile.", [], "network");
+    // Like the service: the bot answering is not enough, the test message must arrive.
+    if (!tg.approvers.length) return fakeTest(true, `Il bot @${tg.bot.username} risponde. Nessun approvatore a cui scrivere.`, "", []);
+    if (telegramScenario === "test-blocked") {
+      const names = tg.approvers.map((a) => a.name).join(", ");
+      return fakeTest(false, "", `Il bot @${tg.bot.username} risponde, ma il messaggio di prova non è arrivato a ${names}. Deve aprire la chat con il bot su Telegram e premere Avvia (o sbloccarlo).`, tg.approvers.map((a) => `${a.name}: messaggio di prova non consegnato`), "not_delivered");
+    }
+    return fakeTest(true, `Il bot @${tg.bot.username} risponde e il messaggio di prova è stato consegnato.`, "", tg.approvers.map((a) => `${a.name}: messaggio di prova inviato`));
+  },
+  telegram_link_start: () => {
+    if (tg.connection.state !== "online" || !tg.bot) fail("conflict", "Il bot non è in linea: riprova quando è collegato a Telegram.");
+    if (tg.approvers.length >= 5) fail("conflict", "Hai già il numero massimo di approvatori: rimuovine uno per collegarne un altro.");
+    return startTelegramLink();
+  },
+  telegram_link_cancel: () => {
+    window.clearTimeout(tg.linkTimer);
+    tg.link = null;
+    tg.linkFailure = null;
+    emitTelegram();
+    return null;
+  },
+  telegram_approvers_list: () => clone(tg.approvers),
+  telegram_approver_revoke: ({ id }) => {
+    const approver = tg.approvers.find((a) => a.id === id);
+    if (!approver) fail("not_found", "Approvatore Telegram non trovato o già eliminato.");
+    tg.approvers = tg.approvers.filter((a) => a.id !== id);
+    for (const c of tg.chats) if (c.kind === "private" && c.tg_chat_id === approver.tg_user_id) c.is_approver = false;
+    logActivity({ api_key_id: null, api_key_name: null, kind: "system", tool: null, summary: `Approvatore Telegram rimosso: ${approver.name}`, ok: true, error: null, duration_ms: null, action_id: null });
+    emitTelegram();
+    return null;
+  },
+  telegram_chats_list: () => telegramChats(),
+  telegram_chat_set_access: ({ id, access }) => {
+    const chat = tg.chats.find((c) => c.id === id);
+    if (!chat) fail("not_found", "Chat Telegram non trovata o già eliminata.");
+    chat.access = access;
+    // Like the store: a change of access accepts the name the chat has now (allowing freezes it).
+    chat.title = chat.live_title ?? chat.title;
+    chat.live_title = null;
+    // Blocking forgets what was stored; back to "new" keeps it.
+    if (access === "blocked") tg.messages = tg.messages.filter((m) => m.chat_id !== id);
+    emitTelegram();
+    return telegramChats().find((c) => c.id === id) as TelegramChat;
+  },
+  telegram_chat_delete: ({ id }) => {
+    if (!tg.chats.some((c) => c.id === id)) fail("not_found", "Chat Telegram non trovata o già eliminata.");
+    tg.chats = tg.chats.filter((c) => c.id !== id);
+    tg.messages = tg.messages.filter((m) => m.chat_id !== id);
+    state.rules = state.rules.filter((r) => r.resource_id !== id);
+    for (const key of state.apiKeys) {
+      const sel = key.scopes.telegram.chats;
+      if (sel.mode === "only") sel.ids = sel.ids.filter((x) => x !== id);
+    }
+    emitTelegram();
+    return null;
+  },
+  telegram_messages_list: ({ chat_id, limit, before }) => {
+    if (!tg.chats.some((c) => c.id === chat_id)) fail("not_found", "Chat Telegram non trovata o già eliminata.");
+    const l = Math.min(Math.max(limit ?? 50, 1), 500);
+    const all = tg.messages.filter((m) => m.chat_id === chat_id).sort((x, y) => x.date.localeCompare(y.date));
+    const cut = before ? all.findIndex((m) => m.id === before) : -1;
+    const older = cut >= 0 ? all.slice(0, cut) : all;
+    return { items: clone(older.slice(-l)), total: older.length, limit: l, offset: 0 };
+  },
+  telegram_messages_clear: ({ chat_id }) => {
+    if (!tg.chats.some((c) => c.id === chat_id)) fail("not_found", "Chat Telegram non trovata o già eliminata.");
+    tg.messages = tg.messages.filter((m) => m.chat_id !== chat_id);
+    emitTelegram();
+    return null;
+  },
 } satisfies Handlers;
 
 // Compile-time check: every command of the contract has a handler (and nothing else).
@@ -1104,6 +1285,7 @@ function filterActivity(filter: ActivityFilter): ActivityEntry[] {
     .filter((e) => !filter.api_key_id || e.api_key_id === filter.api_key_id)
     .filter((e) => filter.ok === null || filter.ok === undefined || e.ok === filter.ok)
     .filter((e) => !filter.action_id || e.action_id === filter.action_id)
+    .filter((e) => !filter.origin || e.origin === filter.origin)
     .filter((e) => !filter.since || e.ts >= filter.since)
     .filter((e) => !filter.until || e.ts <= filter.until)
     .filter((e) => !search || [e.summary, e.tool ?? "", e.api_key_name ?? "", e.error ?? ""].some((s) => s.toLowerCase().includes(search)));
@@ -1220,6 +1402,257 @@ function simulateInstall(version: string): void {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Simulated Telegram bot. Scenario from the URL, e.g. `?telegram=unauthorized`:
+//   ready (default: bot online, one approver, chats, messages, a message to approve) |
+//   empty (no bot: the guided setup from step 1) | fresh (bot online, nobody linked yet) |
+//   unauthorized | conflict | webhook | offline (retries with a live countdown) |
+//   disabled | review (after an import or a restore) |
+//   link-wait (the code is never used) | link-expired | link-attempts (wrong codes arrive, then
+//   the code is cancelled) | link-interrupted (another program uses the bot meanwhile) |
+//   test-blocked («Invia prova»: the bot answers but the message is not delivered)
+// In the token field, a bot id made of one repeated digit picks an error:
+//   000000:… refused, 111111:… network, 222222:… webhook, 999999:… a different bot.
+// Otherwise linking succeeds after 4 s, a new chat shows up after a while, messages keep
+// arriving in the allowed chats and now and then an action is approved "from Telegram".
+// ---------------------------------------------------------------------------------------------
+
+interface TelegramMock {
+  connection: TelegramConnection;
+  /** What stays wrong until the user fixes it (a refused token, another consumer…). */
+  fault: TelegramConnection | null;
+  bot: TelegramStatus["bot"];
+  link: TelegramLink | null;
+  linkFailure: TelegramStatus["link_failure"];
+  needsReview: boolean;
+  approvers: TelegramApprover[];
+  chats: TelegramChat[];
+  messages: TelegramMessage[];
+  linkTimer: number | undefined;
+  retryTimer: number | undefined;
+  offlineAttempt: number;
+}
+
+function seedTelegram(): TelegramMock {
+  const blank = telegramBlank || telegramScenario === "fresh";
+  const fault: TelegramConnection | null =
+    telegramScenario === "unauthorized"
+      ? { state: "unauthorized" }
+      : telegramScenario === "conflict"
+        ? { state: "conflict", reason: "other_consumer" }
+        : telegramScenario === "webhook"
+          ? { state: "conflict", reason: "webhook" }
+          : telegramScenario === "offline"
+            ? { state: "offline", error: "cannot reach Telegram: connection timed out", retry_at: null }
+            : null;
+  const off = telegramScenario === "disabled" || telegramScenario === "review";
+  return {
+    connection: telegramBlank ? { state: "not_configured" } : off ? { state: "disabled" } : (fault ?? { state: "online", since: iso(2 * 3_600_000) }),
+    fault,
+    bot: telegramBlank ? null : clone(TG_BOT),
+    link: null,
+    linkFailure: null,
+    needsReview: telegramScenario === "review",
+    approvers: blank ? [] : seedTelegramApprovers(),
+    chats: blank ? [] : seedTelegramChats(),
+    messages: blank ? [] : seedTelegramMessages(),
+    linkTimer: undefined,
+    retryTimer: undefined,
+    offlineAttempt: 0,
+  };
+}
+
+const tg: TelegramMock = seedTelegram();
+
+function telegramStatus(): TelegramStatus {
+  return clone({
+    connection: tg.connection,
+    bot: tg.bot,
+    approvers: tg.approvers.length,
+    chats_allowed: tg.chats.filter((c) => c.access === "allowed").length,
+    chats_pending: tg.chats.filter((c) => c.access === "pending").length,
+    link: tg.link,
+    link_failure: tg.linkFailure,
+    needs_review: tg.needsReview,
+  });
+}
+
+const emitTelegram = () => emit("telegram-status", telegramStatus());
+
+/** Chats with the counters the store computes from the stored messages. */
+function telegramChats(): TelegramChat[] {
+  return clone(tg.chats).map((c) => {
+    const own = tg.messages.filter((m) => m.chat_id === c.id);
+    const last = own.reduce<string | null>((max, m) => (max === null || m.date > max ? m.date : max), null);
+    return { ...c, message_count: own.length, last_message_at: last ?? c.last_message_at };
+  });
+}
+
+/** Like `TelegramService::refresh`: follows `telegram.enabled`; switching on ends the review. */
+function refreshTelegram(): void {
+  if (!tg.bot) return;
+  window.clearTimeout(tg.retryTimer);
+  if (!state.settings.telegram.enabled) {
+    window.clearTimeout(tg.linkTimer);
+    tg.link = null;
+    tg.connection = { state: "disabled" };
+    emitTelegram();
+    return;
+  }
+  tg.needsReview = false;
+  tg.connection = { state: "connecting" };
+  emitTelegram();
+  tg.retryTimer = window.setTimeout(() => {
+    if (tg.fault?.state === "offline") {
+      tg.offlineAttempt = 0;
+      retryOffline();
+      return;
+    }
+    tg.connection = tg.fault ?? { state: "online", since: nowIso() };
+    emitTelegram();
+  }, 900);
+}
+
+/** Offline: a new attempt after 2, 4, 8 … 60 seconds, each one failing again. */
+function retryOffline(): void {
+  if (tg.fault?.state !== "offline" || !state.settings.telegram.enabled) return;
+  const wait = Math.min(60, 2 ** (tg.offlineAttempt + 1));
+  tg.offlineAttempt += 1;
+  tg.connection = { ...tg.fault, retry_at: new Date(Date.now() + wait * 1000).toISOString() };
+  emitTelegram();
+  tg.retryTimer = window.setTimeout(() => {
+    if (tg.fault?.state !== "offline") return;
+    // The attempt itself: still offline, with no next attempt scheduled yet.
+    tg.connection = { ...tg.fault, retry_at: null };
+    emitTelegram();
+    tg.retryTimer = window.setTimeout(retryOffline, 1200);
+  }, wait * 1000);
+}
+
+const LINK_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/** Who taps Start in the simulated bot, in order. */
+const LINK_PEOPLE: Pick<TelegramApprover, "tg_user_id" | "name" | "username">[] = [
+  { tg_user_id: 48211907, name: "Mario Rossi", username: "mariorossi_arch" },
+  { tg_user_id: 51730022, name: "Giulia Rossi", username: "giulia_r" },
+  { tg_user_id: 60118834, name: "Laura Conti", username: "laura_conti" },
+  { tg_user_id: 66402219, name: "Paolo Rossi", username: null },
+  { tg_user_id: 70950317, name: "Segreteria Studio", username: "studiorossi_segreteria" },
+];
+
+function startTelegramLink(): TelegramLink {
+  window.clearTimeout(tg.linkTimer);
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const code = Array.from(bytes, (b) => LINK_ALPHABET[b % LINK_ALPHABET.length]).join("");
+  // The real code lasts 10 minutes; the "expired" scenario shortens it so the end is visible.
+  const ttl = telegramScenario === "link-expired" ? 12_000 : 10 * 60_000;
+  const link: TelegramLink = { code, url: `https://t.me/${tg.bot?.username ?? ""}?start=${code}`, expires_at: new Date(Date.now() + ttl).toISOString(), wrong_attempts: 0 };
+  tg.link = link;
+  tg.linkFailure = null;
+  emitTelegram();
+  const failWith = (reason: NonNullable<TelegramStatus["link_failure"]>) => () => {
+    if (tg.link?.code !== code) return;
+    tg.link = null;
+    tg.linkFailure = reason;
+    emitTelegram();
+  };
+  if (telegramScenario === "link-expired") tg.linkTimer = window.setTimeout(failWith("expired"), ttl);
+  else if (telegramScenario === "link-attempts") {
+    // Somebody types the code wrong: the page shows each attempt, then the code is cancelled.
+    const wrong = (n: number) => () => {
+      if (tg.link?.code !== code) return;
+      if (n > 3) return failWith("too_many_attempts")();
+      tg.link = { ...tg.link, wrong_attempts: n };
+      emitTelegram();
+      tg.linkTimer = window.setTimeout(wrong(n + 1), 2_500);
+    };
+    tg.linkTimer = window.setTimeout(wrong(1), 2_500);
+  } else if (telegramScenario === "link-interrupted") {
+    tg.linkTimer = window.setTimeout(() => {
+      if (tg.link?.code !== code) return;
+      tg.fault = { state: "conflict", reason: "other_consumer" };
+      tg.connection = tg.fault;
+      failWith("interrupted")();
+    }, 5_000);
+  }
+  else if (telegramScenario === "link-wait") tg.linkTimer = window.setTimeout(failWith("expired"), ttl);
+  else tg.linkTimer = window.setTimeout(() => tg.link?.code === code && linkTelegramApprover(), 4_000);
+  return clone(link);
+}
+
+function linkTelegramApprover(): void {
+  const person = LINK_PEOPLE.find((p) => !tg.approvers.some((a) => a.tg_user_id === p.tg_user_id)) ?? LINK_PEOPLE[0];
+  const approver: TelegramApprover = { id: mockId(), ...person, linked_at: nowIso(), last_seen_at: nowIso() };
+  tg.approvers.push(approver);
+  // The private chat of an approver is a known chat too: hidden from the AI until allowed.
+  const own = tg.chats.find((c) => c.tg_chat_id === person.tg_user_id);
+  if (own) own.is_approver = true;
+  else tg.chats.push({ id: mockId(), tg_chat_id: person.tg_user_id, kind: "private", title: person.name, live_title: null, username: person.username, access: "pending", is_approver: true, bot_present: true, first_seen_at: nowIso(), last_message_at: null, message_count: 0, tag_ids: [] });
+  tg.link = null;
+  tg.linkFailure = null;
+  logActivity({ api_key_id: null, api_key_name: null, kind: "system", tool: null, summary: `Approvatore Telegram collegato: ${approver.name}`, ok: true, error: null, duration_ms: null, action_id: null, origin: "telegram", actor: approver.name });
+  emit("telegram-linked", clone(approver));
+  emitTelegram();
+}
+
+/** Executor of `telegram_send_message`: checks again, sends the approved text, stores it. */
+function sendTelegramMessage(action: Action): { ok: true; result: JsonValue } | { ok: false; error: string } {
+  const preview = action.preview?.type === "telegram" ? action.preview : null;
+  const chat = tg.chats.find((c) => c.id === (preview?.chat_id ?? action.resource_id));
+  if (!tg.bot || tg.connection.state === "unauthorized") return { ok: false, error: "the Telegram bot is not connected" };
+  if (!chat || chat.access !== "allowed") return { ok: false, error: "the chat is no longer allowed by the user" };
+  if (!chat.bot_present) return { ok: false, error: "the bot cannot write to this chat" };
+  const id = mockId();
+  tg.messages.push({ id, chat_id: chat.id, direction: "out", kind: "text", sender_name: tg.bot.name, sender_username: tg.bot.username, sender_is_bot: true, text: preview?.text ?? "", date: nowIso(), reply_to_id: null, action_id: action.id });
+  emitTelegram();
+  return { ok: true, result: { sent: true, chat: chat.title, message_id: 5600 + Math.floor(Math.random() * 300) } };
+}
+
+/** The bot can deliver approval messages right now. */
+function telegramApprovalsLive(): boolean {
+  return tg.connection.state === "online" && state.settings.telegram.enabled && tg.approvers.length > 0;
+}
+
+/** Now and then the user decides from the phone instead of the app. */
+function maybeApproveFromTelegram(action: Action): void {
+  if (!telegramApprovalsLive() || Math.random() > 0.4) return;
+  window.setTimeout(() => {
+    const approver = tg.approvers[0];
+    if (!approver || action.status !== "pending" || !telegramApprovalsLive() || isUpdateBusy()) return;
+    approver.last_seen_at = nowIso();
+    void decideAndExecute(action, `telegram:${approver.id}`, null, approver.name).catch(() => undefined);
+    emitTelegram();
+  }, 7_000 + Math.random() * 5_000);
+}
+
+const TG_INCOMING: { chat: string; from: string; username: string | null; text: string }[] = [
+  { chat: TG_CHAT_SITE, from: "Franco Marino", username: "franco_marino", text: "Aggiornamento: il ponteggio è montato, domani iniziamo con la facciata." },
+  { chat: TG_CHAT_FAMILY, from: "Giulia Rossi", username: "giulia_r", text: "Qualcuno passa a prendere il pane tornando a casa?" },
+  { chat: TG_CHAT_SITE, from: "Geom. Villa", username: "geom_villa", text: "Ho caricato il verbale del sopralluogo nella cartella condivisa." },
+  { chat: TG_CHAT_FAMILY, from: "Paolo Rossi", username: null, text: "Passo io, sono di strada." },
+];
+let tgIncomingIndex = 0;
+
+/** A message arrives in an allowed chat (stored) every so often; elsewhere nothing is kept. */
+function scheduleTelegramMessage(): void {
+  window.setTimeout(() => {
+    const next = TG_INCOMING[tgIncomingIndex % TG_INCOMING.length];
+    tgIncomingIndex += 1;
+    const chat = tg.chats.find((c) => c.id === next.chat);
+    if (tg.connection.state === "online" && chat?.access === "allowed" && chat.bot_present) {
+      tg.messages.push({ id: mockId(), chat_id: chat.id, direction: "in", kind: "text", sender_name: next.from, sender_username: next.username, sender_is_bot: false, text: next.text, date: nowIso(), reply_to_id: null, action_id: null });
+      emitTelegram();
+    }
+    scheduleTelegramMessage();
+  }, 45_000 + Math.random() * 30_000);
+}
+
+/** Somebody writes to the bot for the first time: a new chat waits for the user's decision. */
+function newTelegramChat(): void {
+  if (tg.connection.state !== "online" || tg.chats.some((c) => c.tg_chat_id === 81220457)) return;
+  tg.chats.push({ id: mockId(), tg_chat_id: 81220457, kind: "private", title: "Franco Marino", live_title: null, username: "franco_marino", access: "pending", is_approver: false, bot_present: true, first_seen_at: nowIso(), last_message_at: null, message_count: 0, tag_ids: [] });
+  emitTelegram();
+}
+
+// ---------------------------------------------------------------------------------------------
 // Background life: new requests, expiry, auto-approve end, a few reads.
 // ---------------------------------------------------------------------------------------------
 
@@ -1259,6 +1692,7 @@ async function arrive(): Promise<void> {
     return;
   }
   emitQueue();
+  maybeApproveFromTelegram(action);
 }
 
 function sweep(): void {
@@ -1284,4 +1718,7 @@ if (typeof window !== "undefined") {
   window.setTimeout(() => {
     if (state.settings.updates.auto_check) void runUpdateCheck("auto");
   }, 2_500);
+  if (tg.fault?.state === "offline" && state.settings.telegram.enabled) retryOffline();
+  scheduleTelegramMessage();
+  if (telegramScenario === "ready") window.setTimeout(newTelegramChat, 25_000);
 }

@@ -280,6 +280,7 @@ mod tests {
             folders: Selector::Tags(vec!["t".into()]),
             allow_execute: true,
             approval: KeyApproval::AlwaysAsk,
+            telegram: Default::default(),
         };
         let k = s.update_api_key(&c.key.id, &upd).unwrap();
         assert_eq!(k.name, "Renamed");
@@ -314,7 +315,7 @@ mod tests {
         let a = s.get_action(&mine.id).unwrap();
         assert_eq!(a.status, ActionStatus::Cancelled);
         assert_eq!(a.decided_by, Some(crate::models::DecidedBy::System));
-        assert!(!s.approve_action(&mine.id, &crate::models::DecidedBy::User, None).unwrap());
+        assert!(!s.approve_action(&mine.id, &crate::models::Decider::user(), None).unwrap());
         assert_eq!(s.get_action(&theirs.id).unwrap().status, ActionStatus::Pending);
         assert_eq!(s.get_action(&approved.id).unwrap().status, ActionStatus::Approved, "only pending ones");
 

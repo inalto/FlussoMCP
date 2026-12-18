@@ -2,7 +2,7 @@ import type { MessageKey } from "@/i18n";
 import type { Action } from "@/lib/api/types";
 
 /**
- * Auto-rules match on tool + API key + resource (account or folder) only: they never look at
+ * Auto-rules match on tool + API key + resource (account, folder or chat) only: they never look at
  * the arguments (recipients, paths, content). These helpers spell out that real breadth.
  */
 const SCOPED_TOOLS = [
@@ -16,10 +16,11 @@ const SCOPED_TOOLS = [
   "files_mkdir",
   "files_move",
   "files_delete",
+  "telegram_send_message",
 ] as const;
 type ScopedTool = (typeof SCOPED_TOOLS)[number];
 
-const RISKY_TOOLS = ["mail_send", "mail_reply", "mail_delete", "files_delete"] as const;
+const RISKY_TOOLS = ["mail_send", "mail_reply", "mail_delete", "files_delete", "telegram_send_message"] as const;
 type RiskyTool = (typeof RISKY_TOOLS)[number];
 
 const isScoped = (tool: string): tool is ScopedTool => (SCOPED_TOOLS as readonly string[]).includes(tool);

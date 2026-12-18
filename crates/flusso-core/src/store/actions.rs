@@ -10,12 +10,14 @@ use super::{
     Store, clamp_limit, col_enum, col_enum_opt, col_json, col_json_opt, col_ts, col_ts_opt, like_pattern, ts_opt_sql,
 };
 use crate::error::{CoreError, Result};
-use crate::models::{Action, ActionArgsUpdate, ActionCounts, ActionFilter, ActionStatus, DecidedBy, NewAction, Page};
+use crate::models::{
+    Action, ActionArgsUpdate, ActionCounts, ActionFilter, ActionStatus, DecidedBy, Decider, NewAction, Page,
+};
 use crate::util::{Timestamp, new_id, now, ts_to_sql};
 
 const COLS: &str = "id, created_at, api_key_id, api_key_name, tool, args, original_args, summary, preview, \
     resource_kind, resource_id, resource_label, status, decided_at, decided_by, decision_note, result, error, \
-    executed_at, expires_at";
+    executed_at, expires_at, decided_by_name";
 
 /// Error stored on actions interrupted by an app restart.
 pub const INTERRUPTED_ERROR: &str = "interrupted: FlussoMCP stopped before the action completed";
@@ -38,6 +40,7 @@ fn row_to_action(r: &Row<'_>) -> rusqlite::Result<Action> {
         status: col_enum(r, "status")?,
         decided_at: col_ts_opt(r, "decided_at")?,
         decided_by: decided_by.as_deref().and_then(DecidedBy::parse),
+        decided_by_name: r.get("decided_by_name")?,
         decision_note: r.get("decision_note")?,
         result: col_json_opt(r, "result")?,
         error: r.get("error")?,
@@ -89,7 +92,7 @@ impl Store {
         self.with_conn(|c| {
             c.execute(
                 &format!(
-                    "INSERT INTO actions({COLS}) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,NULL,NULL,NULL,NULL,?15)"
+                    "INSERT INTO actions({COLS}) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7,?8,?9,?10,?11,?12,?13,?14,NULL,NULL,NULL,NULL,?15,NULL)"
                 ),
                 params![
                     id, ts_to_sql(&ts), new.api_key_id, new.api_key_name, new.tool, serde_json::to_string(&new.args)?,
@@ -157,24 +160,26 @@ impl Store {
 
     /// `pending -> approved` (atomic). Returns `false` if the action was not pending anymore
     /// or is past its expiry.
-    pub fn approve_action(&self, id: &str, by: &DecidedBy, note: Option<&str>) -> Result<bool> {
+    pub fn approve_action(&self, id: &str, who: &Decider, note: Option<&str>) -> Result<bool> {
         let ts = ts_to_sql(&now());
         self.with_conn(|c| {
             Ok(c.execute(
-                "UPDATE actions SET status = 'approved', decided_at = ?2, decided_by = ?3, decision_note = ?4
+                "UPDATE actions SET status = 'approved', decided_at = ?2, decided_by = ?3, decision_note = ?4,
+                        decided_by_name = ?5
                  WHERE id = ?1 AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?2)",
-                params![id, ts, by.to_db(), note],
+                params![id, ts, who.by.to_db(), note, who.name],
             )? == 1)
         })
     }
 
     /// `pending -> rejected` (atomic). `note` is returned to the AI.
-    pub fn reject_action(&self, id: &str, by: &DecidedBy, note: Option<&str>) -> Result<bool> {
+    pub fn reject_action(&self, id: &str, who: &Decider, note: Option<&str>) -> Result<bool> {
         self.with_conn(|c| {
             Ok(c.execute(
-                "UPDATE actions SET status = 'rejected', decided_at = ?2, decided_by = ?3, decision_note = ?4
+                "UPDATE actions SET status = 'rejected', decided_at = ?2, decided_by = ?3, decision_note = ?4,
+                        decided_by_name = ?5
                  WHERE id = ?1 AND status = 'pending'",
-                params![id, ts_to_sql(&now()), by.to_db(), note],
+                params![id, ts_to_sql(&now()), who.by.to_db(), note, who.name],
             )? == 1)
         })
     }
@@ -357,14 +362,14 @@ pub(crate) mod tests {
             .map(|_| {
                 let s = s.clone();
                 let id = a.id.clone();
-                std::thread::spawn(move || s.approve_action(&id, &DecidedBy::User, None).unwrap())
+                std::thread::spawn(move || s.approve_action(&id, &Decider::user(), None).unwrap())
             })
             .collect::<Vec<_>>()
             .into_iter()
             .map(|h| h.join().unwrap() as usize)
             .sum();
         assert_eq!(winners, 1);
-        assert!(!s.reject_action(&a.id, &DecidedBy::User, None).unwrap());
+        assert!(!s.reject_action(&a.id, &Decider::user(), None).unwrap());
         assert!(!s.update_pending_action_args(&a.id, &upd).unwrap());
 
         assert!(s.mark_action_executing(&a.id).unwrap());
@@ -374,7 +379,19 @@ pub(crate) mod tests {
         let done = s.get_action(&a.id).unwrap();
         assert_eq!(done.status, ActionStatus::Done);
         assert_eq!(done.decided_by, Some(DecidedBy::User));
+        assert_eq!(done.decided_by_name, None);
         assert!(done.executed_at.is_some());
+
+        // a decision from Telegram keeps the approver's name
+        let who = Decider { by: DecidedBy::Telegram("ap1".into()), name: Some("Mario".into()) };
+        let t = s.insert_action(&new_action("mail_send")).unwrap();
+        assert!(s.approve_action(&t.id, &who, None).unwrap());
+        let t = s.get_action(&t.id).unwrap();
+        assert_eq!(t.decided_by, Some(DecidedBy::Telegram("ap1".into())));
+        assert_eq!(t.decided_by_name.as_deref(), Some("Mario"));
+        let r = s.insert_action(&new_action("mail_send")).unwrap();
+        assert!(s.reject_action(&r.id, &who, None).unwrap());
+        assert_eq!(s.get_action(&r.id).unwrap().decided_by_name.as_deref(), Some("Mario"));
     }
 
     #[test]
@@ -387,7 +404,7 @@ pub(crate) mod tests {
         assert_eq!(auto.decided_by, Some(DecidedBy::Rule("r1".into())));
 
         let r = s.insert_action(&new_action("mail_send")).unwrap();
-        assert!(s.reject_action(&r.id, &DecidedBy::User, Some("no")).unwrap());
+        assert!(s.reject_action(&r.id, &Decider::user(), Some("no")).unwrap());
         assert_eq!(s.get_action(&r.id).unwrap().decision_note.as_deref(), Some("no"));
 
         let c = s.insert_action(&new_action("mail_send")).unwrap();
@@ -397,12 +414,12 @@ pub(crate) mod tests {
         let mut old = new_action("mail_move");
         old.expires_at = Some(now() - chrono::Duration::minutes(1));
         let o = s.insert_action(&old).unwrap();
-        assert!(!s.approve_action(&o.id, &DecidedBy::User, None).unwrap(), "overdue cannot be approved");
+        assert!(!s.approve_action(&o.id, &Decider::user(), None).unwrap(), "overdue cannot be approved");
         assert_eq!(s.expire_overdue_actions(now()).unwrap(), vec![o.id.clone()]);
         assert_eq!(s.get_action(&o.id).unwrap().status, ActionStatus::Expired);
 
         let x = s.insert_action(&new_action("files_write")).unwrap();
-        assert!(s.approve_action(&x.id, &DecidedBy::User, None).unwrap());
+        assert!(s.approve_action(&x.id, &Decider::user(), None).unwrap());
         assert!(s.mark_action_executing(&x.id).unwrap());
         let stale = s.fail_stale_actions().unwrap();
         assert_eq!(stale.len(), 2, "the executing one and the approved auto one");

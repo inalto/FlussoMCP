@@ -68,13 +68,14 @@ export interface Page<T> {
 export type BuiltinTagId =
   | "00000000-0000-7000-8000-000000000001" // email
   | "00000000-0000-7000-8000-000000000002" // file
-  | "00000000-0000-7000-8000-000000000003"; // sistema
+  | "00000000-0000-7000-8000-000000000003" // sistema
+  | "00000000-0000-7000-8000-000000000004"; // telegram
 
 // ---------------------------------------------------------------------------------------------
 // Tags
 // ---------------------------------------------------------------------------------------------
 
-export type TagTargetKind = "tool" | "mail_account" | "folder" | "guideline";
+export type TagTargetKind = "tool" | "mail_account" | "folder" | "guideline" | "telegram_chat";
 
 export interface Tag {
   id: string;
@@ -97,6 +98,7 @@ export interface TagUsage {
   mail_accounts: number;
   folders: number;
   guidelines: number;
+  telegram_chats: number;
   total: number;
 }
 
@@ -249,6 +251,15 @@ export type Selector =
 
 export type KeyApproval = "inherit" | "always_ask" | "auto_approve";
 
+/** Telegram permissions of a key. Reading and sending are separate: a key that may only
+ *  propose messages cannot read the conversations. `chats.mode = "none"` = no Telegram tool. */
+export interface TelegramScope {
+  /** `only` ids are chat ids (`TelegramChat.id`). */
+  chats: Selector;
+  read: boolean;
+  send: boolean;
+}
+
 export interface ApiKeyScopes {
   /** `only` ids are tool names. `none` is not meaningful for tools. */
   tools: Selector;
@@ -257,6 +268,10 @@ export interface ApiKeyScopes {
   /** false = read-only key. */
   allow_execute: boolean;
   approval: KeyApproval;
+  /** Always present in what the backend returns. Keys created before the Telegram integration
+   *  get `{ chats: { mode: "none" }, read: false, send: false }`; the backend applies the same
+   *  default when an input omits the field. */
+  telegram: TelegramScope;
 }
 
 export interface ApiKey {
@@ -313,7 +328,7 @@ export interface ToolSettingsPatch {
   approval?: ToolApproval | null;
 }
 
-export type ResourceKind = "mail_account" | "folder";
+export type ResourceKind = "mail_account" | "folder" | "telegram_chat";
 
 export interface AutoRule {
   id: string;
@@ -365,8 +380,9 @@ export type ActionStatus =
   | "expired"
   | "cancelled";
 
-/** `user` | `auto` | `key` | `system` | `rule:<rule id>` */
-export type DecidedBy = "user" | "auto" | "key" | "system" | `rule:${string}`;
+/** `user` | `auto` | `key` | `system` | `rule:<rule id>` | `telegram:<approver id>` (the name of
+ *  the approver is in `Action.decided_by_name`). */
+export type DecidedBy = "user" | "auto" | "key" | "system" | `rule:${string}` | `telegram:${string}`;
 
 export interface MailAddress {
   name?: string | null;
@@ -437,7 +453,25 @@ export interface OperationPreview {
   destructive_permanent: boolean;
 }
 
-export type ActionPreview = EmailPreview | FilePreview | OperationPreview;
+/** An outgoing Telegram message: `text` is exactly what is sent (plain text, no formatting). */
+export interface TelegramPreview {
+  type: "telegram";
+  chat_id: string;
+  /** The name the user allowed (frozen then: see `TelegramChat.title`). */
+  chat_title: string;
+  chat_kind: TelegramChatKind;
+  /** The chat's @username when the action was queued (without `@`), if it has one. */
+  chat_username: string | null;
+  /** Telegram's stable id of the chat: tells apart two chats with the same name. */
+  chat_tg_id: number;
+  text: string;
+  /** The message being replied to, if any. */
+  reply_to: { sender: string | null; excerpt: string } | null;
+  /** Sent without a notification sound. */
+  silent: boolean;
+}
+
+export type ActionPreview = EmailPreview | FilePreview | OperationPreview | TelegramPreview;
 
 export interface Action {
   id: string;
@@ -456,6 +490,8 @@ export interface Action {
   status: ActionStatus;
   decided_at: Timestamp | null;
   decided_by: DecidedBy | null;
+  /** Name of the approver when the decision came from Telegram (snapshot). */
+  decided_by_name: string | null;
   decision_note: string | null;
   result: JsonValue | null;
   error: string | null;
@@ -523,10 +559,18 @@ export interface ActivityEntry {
   error: string | null;
   duration_ms: number | null;
   action_id: string | null;
+  /** Where the row comes from when it is not the app or the MCP server. */
+  origin: ActivityOrigin | null;
+  /** Name of the Telegram approver who caused it. */
+  actor: string | null;
 }
+
+export type ActivityOrigin = "telegram";
 
 export interface ActivityFilter {
   kinds?: ActivityKind[];
+  /** Only rows with this origin. */
+  origin?: ActivityOrigin | null;
   tool?: string | null;
   api_key_id?: string | null;
   ok?: boolean | null;
@@ -601,6 +645,9 @@ export interface Settings {
   notifications: { enabled: boolean };
   /** In-app updates: automatic check, and the release the user chose to skip. */
   updates: { auto_check: boolean; skipped_version: string | null };
+  /** Telegram bot preferences (the token is never here: it lives in the vault). `enabled` has
+   *  no effect without a token; `retention_days` 1–365. */
+  telegram: { enabled: boolean; detail: TelegramDetail; notify_updates: boolean; retention_days: number };
 }
 
 /** Partial update (runtime switches have dedicated commands). Ranges: port 1024–65535,
@@ -617,7 +664,114 @@ export interface SettingsPatch {
   app_close_to_tray?: boolean | null;
   notifications_enabled?: boolean | null;
   updates_auto_check?: boolean | null;
+  telegram_enabled?: boolean | null;
+  telegram_detail?: TelegramDetail | null;
+  telegram_notify_updates?: boolean | null;
+  /** 1–365. */
+  telegram_retention_days?: number | null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Telegram (DESIGN.md section 11)
+// ---------------------------------------------------------------------------------------------
+
+/** State of the connection to the bot, tagged by `state`. */
+export type TelegramConnection =
+  | { state: "not_configured" }
+  | { state: "disabled" }
+  | { state: "connecting" }
+  | { state: "online"; since: Timestamp }
+  | { state: "offline"; error: string; retry_at: Timestamp | null }
+  | { state: "unauthorized" }
+  | { state: "conflict"; reason: "other_consumer" | "webhook" }
+  | { state: "stopped" };
+
+export interface TelegramBot {
+  id: number;
+  username: string;
+  name: string;
+  /** `false` = privacy mode on: in groups the bot only sees commands and replies to it. */
+  can_read_group_messages: boolean | null;
+}
+
+/** A one-time code to link an approver. */
+export interface TelegramLink {
+  code: string;
+  /** `https://t.me/<bot>?start=<code>` */
+  url: string;
+  expires_at: Timestamp;
+  /** Wrong codes received so far: the bot never answers them, the page shows them. */
+  wrong_attempts: number;
+}
+
+export interface TelegramStatus {
+  connection: TelegramConnection;
+  bot: TelegramBot | null;
+  approvers: number;
+  chats_allowed: number;
+  chats_pending: number;
+  /** The link code being waited for, if any. */
+  link: TelegramLink | null;
+  /** Why the last link code ended without linking anybody. `interrupted`: another program used
+   *  the bot or the token was refused while the code was waiting (it could have been read). */
+  link_failure: "expired" | "too_many_attempts" | "interrupted" | null;
+  /** After an import or a backup restore: review approvers and chats, then switch the bot on. */
+  needs_review: boolean;
+}
+
+export interface TelegramApprover {
+  id: string;
+  tg_user_id: number;
+  name: string;
+  username: string | null;
+  linked_at: Timestamp;
+  last_seen_at: Timestamp | null;
+}
+
+export type TelegramChatKind = "private" | "group" | "supergroup" | "channel";
+export type TelegramChatAccess = "pending" | "allowed" | "blocked";
+
+export interface TelegramChat {
+  id: string;
+  tg_chat_id: number;
+  kind: TelegramChatKind;
+  /** While the chat is `allowed` this is the name it had when the user allowed it: the other
+   *  side can rename itself, the permission stays tied to the name the user saw. */
+  title: string;
+  /** The name on Telegram now, only when it differs from `title` (the chat was renamed). */
+  live_title: string | null;
+  username: string | null;
+  access: TelegramChatAccess;
+  /** The private chat of an approver (its control messages are never stored). */
+  is_approver: boolean;
+  /** `false` once the bot was removed from the group or blocked by the user. */
+  bot_present: boolean;
+  first_seen_at: Timestamp;
+  last_message_at: Timestamp | null;
+  message_count: number;
+  tag_ids: string[];
+}
+
+/** A stored message of an allowed chat: what the AI can read. */
+export interface TelegramMessage {
+  id: string;
+  chat_id: string;
+  direction: "in" | "out";
+  /** `media`: photo, file and the like; only the caption is kept. */
+  kind: "text" | "media";
+  sender_name: string | null;
+  sender_username: string | null;
+  sender_is_bot: boolean;
+  text: string;
+  date: Timestamp;
+  /** Id of the stored message this one replies to. */
+  reply_to_id: string | null;
+  /** The queue action that sent it (outgoing messages). */
+  action_id: string | null;
+}
+
+/** How much of an action the approval messages on Telegram show. `minimal` has no Approve button. */
+export type TelegramDetail = "minimal" | "summary" | "preview";
 
 // ---------------------------------------------------------------------------------------------
 // Server, connection tests, app info
@@ -647,6 +801,8 @@ export interface ServerInfo {
 }
 
 export interface ConnectionTestResult {
+  /** For the Telegram bot: `false` also when the bot answers but a test message did not reach
+   *  an approver (`error_code = "not_delivered"`). */
   ok: boolean;
   message: string;
   latency_ms: number | null;
@@ -724,6 +880,7 @@ export interface ImportCounts {
   api_keys: number;
   tool_settings: number;
   auto_rules: number;
+  telegram_chats: number;
   guidelines: number;
   secrets: number;
 }

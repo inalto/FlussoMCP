@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flusso_core::AppEvent;
-use flusso_core::models::{ActionFilter, ActionStatus, Language};
+use flusso_core::models::{ActionFilter, ActionStatus, Language, TelegramSettings};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -25,6 +25,7 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
     let notify_scheduled = Arc::new(AtomicBool::new(false));
     tauri::async_runtime::spawn(async move {
         let mut last_pending = core.store.action_counts().map(|c| c.pending).unwrap_or(0);
+        let mut last_telegram = core.store.get_settings().ok().map(|s| s.telegram);
         loop {
             let event = match rx.recv().await {
                 Ok(ev) => ev,
@@ -77,11 +78,27 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
                     if let Some(u) = app.try_state::<crate::updater::UpdateService>() {
                         u.auto_check_changed(settings.updates.auto_check);
                     }
+                    // The bot follows its own preferences only: saving the theme or the port
+                    // must not restart a polling that was stopped on purpose (see
+                    // `telegram_settings_changed`). An import calls `refresh` by itself.
+                    if telegram_settings_changed(&mut last_telegram, &settings.telegram) {
+                        let telegram = core.telegram.clone();
+                        tauri::async_runtime::spawn(async move { telegram.refresh().await });
+                    }
                 }
-                AppEvent::ActivityAdded(_) => {}
+                AppEvent::ActivityAdded(_) | AppEvent::Telegram(_) | AppEvent::TelegramLinked(_) => {}
             }
         }
     });
+}
+
+/// Whether the Telegram preferences differ from the last ones seen (which are updated).
+fn telegram_settings_changed(last: &mut Option<TelegramSettings>, current: &TelegramSettings) -> bool {
+    if last.as_ref() == Some(current) {
+        return false;
+    }
+    *last = Some(current.clone());
+    true
 }
 
 pub(crate) fn window_in_front(app: &AppHandle) -> bool {
@@ -145,5 +162,24 @@ pub fn notify_hidden_to_tray(app: &AppHandle, core: &Core) {
     };
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::debug!(error = %e, "cannot show the notification");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_change_of_the_telegram_preferences_refreshes_the_bot() {
+        let mut settings = flusso_core::models::Settings::default();
+        let mut last = Some(settings.telegram.clone());
+        // theme, port, pause... : the bot is left alone (it may be stopped on purpose)
+        settings.server.paused = true;
+        assert!(!telegram_settings_changed(&mut last, &settings.telegram));
+        settings.telegram.enabled = !settings.telegram.enabled;
+        assert!(telegram_settings_changed(&mut last, &settings.telegram));
+        assert!(!telegram_settings_changed(&mut last, &settings.telegram), "told once");
+        // nothing known yet (the settings could not be read at start): refresh
+        assert!(telegram_settings_changed(&mut None, &settings.telegram));
     }
 }

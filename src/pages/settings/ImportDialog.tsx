@@ -19,6 +19,7 @@ const COUNT_ROWS: { key: Exclude<keyof ImportCounts, "taggings">; label: Setting
   { key: "api_keys", label: "countKeys" },
   { key: "tool_settings", label: "countTools" },
   { key: "auto_rules", label: "countRules" },
+  { key: "telegram_chats", label: "countTelegramChats" },
   { key: "guidelines", label: "countGuidelines" },
   { key: "tags", label: "countTags" },
   { key: "secrets", label: "countSecrets" },

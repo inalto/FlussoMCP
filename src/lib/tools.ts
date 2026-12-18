@@ -17,9 +17,12 @@ import {
   Mail,
   MailOpen,
   MailSearch,
+  MessageSquareText,
+  MessagesSquare,
   Reply,
   ScrollText,
   Send,
+  SendHorizontal,
   Trash2,
   XCircle,
   NotebookPen,
@@ -27,7 +30,7 @@ import {
 } from "lucide-react";
 import type { MessageKey } from "@/i18n";
 
-export type ToolFamily = "email" | "file" | "system" | "other";
+export type ToolFamily = "email" | "file" | "telegram" | "system" | "other";
 
 export interface ToolMeta {
   icon: LucideIcon;
@@ -56,6 +59,9 @@ const META: Record<string, Omit<ToolMeta, "family"> & { family?: ToolFamily }> =
   files_mkdir: { icon: FolderPlus, label: "tool.files_mkdir", destructive: false },
   files_move: { icon: FolderInput, label: "tool.files_move", destructive: false },
   files_delete: { icon: Trash2, label: "tool.files_delete", destructive: true },
+  telegram_list_chats: { icon: MessagesSquare, label: "tool.telegram_list_chats", destructive: false },
+  telegram_read_messages: { icon: MessageSquareText, label: "tool.telegram_read_messages", destructive: false },
+  telegram_send_message: { icon: SendHorizontal, label: "tool.telegram_send_message", destructive: false },
   flusso_guidelines: { icon: ScrollText, label: "tool.flusso_guidelines", destructive: false },
   flusso_action_status: { icon: ListChecks, label: "tool.flusso_action_status", destructive: false },
   flusso_pending_actions: { icon: ListChecks, label: "tool.flusso_pending_actions", destructive: false },
@@ -64,9 +70,20 @@ const META: Record<string, Omit<ToolMeta, "family"> & { family?: ToolFamily }> =
 
 export function toolMeta(tool: string | null | undefined): ToolMeta {
   const name = tool ?? "";
-  const family: ToolFamily = name.startsWith("mail_") ? "email" : name.startsWith("files_") ? "file" : name.startsWith("flusso_") ? "system" : "other";
+  const family: ToolFamily = name.startsWith("mail_")
+    ? "email"
+    : name.startsWith("files_")
+      ? "file"
+      : name.startsWith("telegram_")
+        ? "telegram"
+        : name.startsWith("flusso_")
+          ? "system"
+          : "other";
   const m = META[name];
-  if (!m) return { icon: family === "email" ? Mail : family === "file" ? FileText : CircleHelp, family, label: null, destructive: /delete|remove/.test(name) };
+  if (!m) {
+    const icon = family === "email" ? Mail : family === "file" ? FileText : family === "telegram" ? MessagesSquare : CircleHelp;
+    return { icon, family, label: null, destructive: /delete|remove/.test(name) };
+  }
   return { family, ...m };
 }
 
@@ -78,6 +95,8 @@ export function familyTileClass(family: ToolFamily, destructive = false): string
       return "bg-primary-soft text-primary-soft-fg";
     case "file":
       return "bg-info-soft text-info-fg";
+    case "telegram":
+      return "bg-telegram-soft text-telegram-fg";
     case "system":
       return "bg-neutral-soft text-neutral-fg";
     default:

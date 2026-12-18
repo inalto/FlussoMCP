@@ -75,8 +75,11 @@ export function Dialog({
               contentRef.current?.focus();
               return;
             }
-            // Start in the first field of the body rather than on the close button.
-            const target = bodyRef.current?.querySelector<HTMLElement>("[autofocus], input:not([type=hidden]), textarea, select");
+            // Start where the dialog says (`data-autofocus`, also on a footer button), else in
+            // the first field of the body, rather than on the close button.
+            const target =
+              contentRef.current?.querySelector<HTMLElement>("[data-autofocus]:not(:disabled)") ??
+              bodyRef.current?.querySelector<HTMLElement>("[autofocus], input:not([type=hidden]), textarea, select");
             if (target) {
               e.preventDefault();
               target.focus();

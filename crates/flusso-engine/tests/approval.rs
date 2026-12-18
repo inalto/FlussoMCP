@@ -739,5 +739,5 @@ async fn guidelines_preview_and_connection_tests() {
     let bad = h.engine.test_mail_account(&h.account, Some("wrong")).await;
     assert!(!bad.ok && bad.error_code.as_deref() == Some("auth_failed"));
     assert!(h.engine.test_folder(&h.docs, None).await.ok);
-    assert_eq!(h.engine.tools().unwrap().len(), 22);
+    assert_eq!(h.engine.tools().unwrap().len(), 25);
 }

@@ -301,9 +301,12 @@ function Outcome({ tone, icon, title, children, aside }: { tone: "success" | "da
   );
 }
 
-function decidedByLabel(t: ReturnType<typeof useT>["t"], d: Action["decided_by"]): string {
+function decidedByLabel(t: ReturnType<typeof useT>["t"], action: Pick<Action, "decided_by" | "decided_by_name">): string {
+  const d = action.decided_by;
   if (!d) return "";
   if (d.startsWith("rule:")) return t("decided.rule");
+  // Decided from the phone: the name of the approver, as it was at that moment.
+  if (d.startsWith("telegram:")) return action.decided_by_name ? t("decided.telegram", { name: action.decided_by_name }) : t("decided.telegramUnknown");
   if (d === "user" || d === "auto" || d === "key" || d === "system") return t(`decided.${d}`);
   return d;
 }
@@ -332,7 +335,7 @@ function ResultView({ result }: { result: JsonValue }) {
 function OutcomePanel({ action }: { action: Action }) {
   const { t, language } = useT();
   const when = action.decided_at ? formatDateTime(action.decided_at, language) : "";
-  const by = decidedByLabel(t, action.decided_by);
+  const by = decidedByLabel(t, action);
   const decided = by ? t("detail.decided", { by, when }) : when;
   switch (action.status) {
     case "done":

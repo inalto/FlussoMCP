@@ -487,6 +487,56 @@ pub struct FilesDeleteArgs {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TelegramReadArgs {
+    pub chat: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub since: Option<flusso_core::Timestamp>,
+}
+
+impl TelegramReadArgs {
+    pub fn validate(&self) -> Result<(), ToolError> {
+        if self.limit.is_some_and(|l| !(1..=100).contains(&l)) {
+            return Err(ToolError::invalid("limit must be between 1 and 100"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramSendArgs {
+    pub chat: String,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub silent: bool,
+}
+
+impl TelegramSendArgs {
+    /// The text is sent as it is (no trimming: what the user approves is what arrives).
+    pub fn validate(&self) -> Result<(), ToolError> {
+        if self.text.trim().is_empty() {
+            return Err(ToolError::invalid("text must not be empty"));
+        }
+        if flusso_core::telegram::tg_text_len(&self.text) > flusso_core::telegram::TG_MAX_TEXT_CHARS {
+            return Err(ToolError::invalid(
+                "text is too long: a Telegram message holds at most 4096 UTF-16 code units (an emoji counts as 2)",
+            ));
+        }
+        if self.text.contains('\0') {
+            return Err(ToolError::invalid("text contains a NUL character"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuidelinesArgs {
     #[serde(default)]
     pub tags: Vec<String>,

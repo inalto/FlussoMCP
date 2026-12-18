@@ -1484,6 +1484,7 @@ dependencies = [
  "flusso-engine",
  "flusso-files",
  "flusso-mail",
+ "flusso-telegram",
  "regex",
  "semver",
  "serde",
@@ -1573,6 +1574,26 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "flusso-telegram"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "flusso-core",
+ "flusso-engine",
+ "rand",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]

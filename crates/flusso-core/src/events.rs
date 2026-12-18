@@ -6,13 +6,15 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::models::{ActionCounts, ActivityEntry, ServerStatus, Settings};
+use crate::models::{ActionCounts, ActivityEntry, ServerStatus, Settings, TelegramApprover, TelegramStatus};
 
 /// Webview event names (see `EVENTS` in `src/lib/api/commands.ts`).
 pub const EVENT_QUEUE_CHANGED: &str = "queue-changed";
 pub const EVENT_ACTIVITY_ADDED: &str = "activity-added";
 pub const EVENT_SERVER_STATUS: &str = "server-status";
 pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+pub const EVENT_TELEGRAM_STATUS: &str = "telegram-status";
+pub const EVENT_TELEGRAM_LINKED: &str = "telegram-linked";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -22,6 +24,10 @@ pub enum AppEvent {
     ActivityAdded(ActivityEntry),
     ServerStatus(ServerStatus),
     SettingsChanged(Settings),
+    /// Telegram connection, approvers, chats or link code changed.
+    Telegram(TelegramStatus),
+    /// An approver was linked with the one-time code.
+    TelegramLinked(TelegramApprover),
 }
 
 impl AppEvent {
@@ -32,6 +38,8 @@ impl AppEvent {
             Self::ActivityAdded(_) => EVENT_ACTIVITY_ADDED,
             Self::ServerStatus(_) => EVENT_SERVER_STATUS,
             Self::SettingsChanged(_) => EVENT_SETTINGS_CHANGED,
+            Self::Telegram(_) => EVENT_TELEGRAM_STATUS,
+            Self::TelegramLinked(_) => EVENT_TELEGRAM_LINKED,
         }
     }
 
@@ -42,6 +50,8 @@ impl AppEvent {
             Self::ActivityAdded(p) => serde_json::to_value(p),
             Self::ServerStatus(p) => serde_json::to_value(p),
             Self::SettingsChanged(p) => serde_json::to_value(p),
+            Self::Telegram(p) => serde_json::to_value(p),
+            Self::TelegramLinked(p) => serde_json::to_value(p),
         };
         v.unwrap_or(serde_json::Value::Null)
     }

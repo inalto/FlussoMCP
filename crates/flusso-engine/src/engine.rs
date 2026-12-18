@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use flusso_core::backend::{NoopSecretSink, SecretSink, StorageCtx};
 use flusso_core::models::{
     Action, ActionArgsUpdate, ActionDraftPreview, ActionFilter, ActionStatus, ActivityKind, ApiKey, AutoApprove,
-    AutoApproveDuration, AutoRule, BulkFailure, BulkResult, ConnectionTestResult, DecidedBy, Folder, GuidelinesPreview,
-    KeyApproval, MailAccount, NewAction, NewActivity, RuleFromAction, RuleFromActionResult, ServerInfo, ServerState,
-    ServerStatus, Settings, ToolApproval, ToolInfo, ToolKind, ToolSettingsPatch, folder_secret_ref, mail_secret_ref,
+    AutoApproveDuration, AutoRule, BulkFailure, BulkResult, ConnectionTestResult, DecidedBy, Decider, Folder,
+    GuidelinesPreview, KeyApproval, MailAccount, NewAction, NewActivity, RuleFromAction, RuleFromActionResult,
+    ServerInfo, ServerState, ServerStatus, Settings, ToolApproval, ToolInfo, ToolKind, ToolSettingsPatch,
+    folder_secret_ref, mail_secret_ref,
 };
 use flusso_core::{
-    AppEvent, CoreError, EventBus, MailBackend, Result, SecretVault, StorageBackend, Store, VaultSecretSink, Zeroizing,
-    now,
+    AppEvent, CoreError, EventBus, MailBackend, Result, SecretVault, StorageBackend, Store, TelegramApi,
+    VaultSecretSink, Zeroizing, now,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -25,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::access::{self, Availability, CallContext, ToolView};
 use crate::catalog::{self, ToolDef};
-use crate::describe::{self, decided_by_label, truncate};
+use crate::describe::{self, approver_label, truncate};
 use crate::error::ToolError;
 use crate::preview::{Prepared, ResourceRef};
 use crate::server::ServerHandle;
@@ -44,6 +45,10 @@ const UNSAVED_ID: &str = "unsaved";
 const ERROR_MAX_CHARS: usize = 2000;
 /// Refusal of an approval while [`Engine::hold_approvals`] is on (translated by the shell).
 pub const APPROVALS_HELD: &str = "an update is being installed: approvals are paused until the app restarts";
+/// Stored Telegram messages kept per chat, whatever their age.
+pub const TELEGRAM_MAX_MESSAGES_PER_CHAT: u32 = 1000;
+/// Records of closed approval messages are kept this long.
+pub const TELEGRAM_NOTICE_RETENTION_DAYS: i64 = 7;
 
 /// Result of a tool call as given to the MCP client.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,7 +98,9 @@ pub fn action_status_json(a: &Action) -> Value {
         }
         ActionStatus::Done => {
             let mut m = match &a.decided_by {
-                Some(DecidedBy::User) | None => "Approved by the user and executed.".to_owned(),
+                Some(DecidedBy::User | DecidedBy::Telegram(_)) | None => {
+                    "Approved by the user and executed.".to_owned()
+                }
                 Some(_) => "Approved automatically and executed.".to_owned(),
             };
             if modified {
@@ -123,7 +130,9 @@ pub fn action_status_json(a: &Action) -> Value {
     });
     let obj = v.as_object_mut().expect("json object");
     if let Some(d) = &a.decided_by {
-        obj.insert("decided_by".into(), json!(d));
+        // The approver's internal id is of no use to the AI.
+        let by = if matches!(d, DecidedBy::Telegram(_)) { json!("telegram") } else { json!(d) };
+        obj.insert("decided_by".into(), by);
         obj.insert("decided_at".into(), json!(a.decided_at));
     }
     if let Some(n) = a.decision_note.as_deref().filter(|n| !n.trim().is_empty()) {
@@ -199,6 +208,8 @@ pub(crate) struct Inner {
     pub(crate) mail: Arc<dyn MailBackend>,
     pub(crate) storage: Arc<dyn StorageBackend>,
     pub(crate) events: EventBus,
+    /// Telegram client, set by the shell (`None` = `telegram_send_message` cannot run).
+    telegram: RwLock<Option<Arc<dyn TelegramApi>>>,
     waiters: Mutex<HashMap<String, watch::Sender<bool>>>,
     status: Mutex<ServerStatus>,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
@@ -226,6 +237,10 @@ fn read_lock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 impl Inner {
+    pub(crate) fn telegram(&self) -> Option<Arc<dyn TelegramApi>> {
+        read_lock(&self.telegram).clone()
+    }
+
     pub(crate) fn mail_secret(&self, account: &MailAccount) -> std::result::Result<Zeroizing<String>, ToolError> {
         let stored = match &account.secret_ref {
             Some(r) => self.vault.get(r)?,
@@ -261,16 +276,16 @@ impl Inner {
     }
 
     fn log_system(&self, summary: impl Into<String>, action_id: Option<String>) {
+        self.log_system_as(summary, action_id, None);
+    }
+
+    /// A `system` row, attributed to who caused it when that was not the user at the app.
+    fn log_system_as(&self, summary: impl Into<String>, action_id: Option<String>, who: Option<&Decider>) {
         self.log(NewActivity {
-            api_key_id: None,
-            api_key_name: None,
-            kind: ActivityKind::System,
-            tool: None,
-            summary: truncate(&summary.into(), describe::SUMMARY_MAX_CHARS),
-            ok: true,
-            error: None,
-            duration_ms: None,
             action_id,
+            origin: who.and_then(Decider::origin),
+            actor: who.and_then(|w| w.name.clone()),
+            ..NewActivity::system(truncate(&summary.into(), describe::SUMMARY_MAX_CHARS))
         });
     }
 
@@ -356,6 +371,7 @@ impl Engine {
                 mail,
                 storage,
                 events,
+                telegram: RwLock::new(None),
                 waiters: Mutex::new(HashMap::new()),
                 status: Mutex::new(status),
                 lifecycle: tokio::sync::Mutex::new(Lifecycle { server: None, housekeeping: None }),
@@ -372,6 +388,19 @@ impl Engine {
 
     pub fn events(&self) -> &EventBus {
         &self.inner.events
+    }
+
+    /// Gives the engine the Telegram client used by `telegram_send_message` (the same instance
+    /// the polling service uses, so both share one send pacing). Without it the tool fails with
+    /// "the Telegram bot is not connected".
+    pub fn set_telegram(&self, api: Arc<dyn TelegramApi>) {
+        *self.inner.telegram.write().unwrap_or_else(|e| e.into_inner()) = Some(api);
+    }
+
+    /// Writes an activity row and publishes it (for the shell and the Telegram service, which
+    /// have no other way to reach the log).
+    pub fn log_activity(&self, entry: NewActivity) {
+        self.inner.log(entry);
     }
 
     /// Turns the approval hold on or off (on while an update is being installed). While on,
@@ -512,9 +541,19 @@ impl Engine {
 
     /// Pause = keep listening but refuse tool calls.
     pub fn set_paused(&self, paused: bool) -> Result<ServerStatus> {
+        self.set_paused_as(paused, None)
+    }
+
+    /// [`Engine::set_paused`] on behalf of somebody else than the user at the app (an approver
+    /// from Telegram): the activity row says who.
+    pub fn set_paused_as(&self, paused: bool, who: Option<&Decider>) -> Result<ServerStatus> {
         let settings = self.inner.store.set_server_paused(paused)?;
         self.inner.events.publish(AppEvent::SettingsChanged(settings));
-        self.inner.log_system(if paused { "Server MCP in pausa" } else { "Server MCP ripreso" }, None);
+        let mut summary = if paused { "Server MCP in pausa" } else { "Server MCP ripreso" }.to_owned();
+        if let Some(label) = who.and_then(via_label) {
+            summary.push_str(&format!(" (da {label})"));
+        }
+        self.inner.log_system_as(summary, None, who);
         Ok(self.set_status(|s| s.paused = paused))
     }
 
@@ -650,6 +689,14 @@ impl Engine {
             // Finished actions follow the same retention (their arguments can hold whole email
             // bodies and file contents); pending / running ones are never purged.
             let m = inner.store.purge_actions_before(cutoff)?;
+            // Telegram retention lives here (not in the bot service) so it holds with the bot off.
+            let tg_cutoff = now() - chrono::Duration::days(i64::from(settings.telegram.retention_days));
+            let t = inner.store.purge_telegram_messages(tg_cutoff, TELEGRAM_MAX_MESSAGES_PER_CHAT)?;
+            let closed = now() - chrono::Duration::days(TELEGRAM_NOTICE_RETENTION_DAYS);
+            inner.store.purge_closed_telegram_notices(closed)?;
+            if t > 0 {
+                tracing::info!(messages = t, "old Telegram messages purged");
+            }
             inner.store.set_setting_value(marker, &json!(flusso_core::util::ts_to_sql(&now())))?;
             if n > 0 || m > 0 {
                 tracing::info!(activity = n, actions = m, "old history purged");
@@ -752,6 +799,8 @@ impl Engine {
             error: Some(why.to_owned()),
             duration_ms: None,
             action_id: None,
+            origin: None,
+            actor: None,
         });
     }
 
@@ -842,6 +891,8 @@ impl Engine {
             error: outcome.err().map(|e| truncate(e, ERROR_MAX_CHARS)),
             duration_ms: duration_ms(started),
             action_id,
+            origin: None,
+            actor: None,
         });
     }
 
@@ -987,7 +1038,8 @@ impl Engine {
         if let Err(e) = persisted {
             tracing::error!(error = %e, action = id, "cannot persist the action outcome");
         }
-        let who = action.decided_by.as_ref().map(decided_by_label).unwrap_or("utente");
+        let who = approver_label(&action);
+        let from_telegram = matches!(action.decided_by, Some(DecidedBy::Telegram(_)));
         let verb = if outcome.is_ok() { "Eseguita" } else { "Fallita" };
         inner.log(NewActivity {
             api_key_id: action.api_key_id.clone(),
@@ -999,6 +1051,8 @@ impl Engine {
             error: error_text,
             duration_ms: duration_ms(started),
             action_id: Some(id.to_owned()),
+            origin: from_telegram.then_some(flusso_core::models::ActivityOrigin::Telegram),
+            actor: if from_telegram { action.decided_by_name.clone() } else { None },
         });
         inner.publish_queue();
         inner.notify_final(id);
@@ -1023,10 +1077,13 @@ impl Engine {
 
     /// Approves a pending action and runs it; returns the final state.
     pub async fn approve(&self, id: &str, note: Option<String>) -> Result<Action> {
-        self.approve_as(id, &DecidedBy::User, note).await
+        self.approve_as(id, &Decider::user(), note).await
     }
 
-    async fn approve_as(&self, id: &str, by: &DecidedBy, note: Option<String>) -> Result<Action> {
+    /// [`Engine::approve`] for any decider (the user at the app, an approver from Telegram):
+    /// the same atomic `pending -> approved` transition, the same hold check under the same
+    /// lock, the same execution. There is no other way to approve an action.
+    pub async fn approve_as(&self, id: &str, by: &Decider, note: Option<String>) -> Result<Action> {
         let note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
         let approved = {
             let held = read_lock(&self.inner.approval_hold);
@@ -1044,12 +1101,21 @@ impl Engine {
 
     /// Rejects a pending action; the note is returned to the AI.
     pub async fn reject(&self, id: &str, note: Option<String>) -> Result<Action> {
+        self.reject_as(id, &Decider::user(), note).await
+    }
+
+    /// [`Engine::reject`] for any decider.
+    pub async fn reject_as(&self, id: &str, who: &Decider, note: Option<String>) -> Result<Action> {
         let note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
-        if !self.inner.store.reject_action(id, &DecidedBy::User, note.as_deref())? {
+        if !self.inner.store.reject_action(id, who, note.as_deref())? {
             return Err(self.not_pending(id));
         }
         let a = self.inner.store.get_action(id)?;
-        self.inner.log_system(format!("Rifiutata dall'utente: {}", a.summary), Some(id.to_owned()));
+        let by = match via_label(who) {
+            Some(label) => format!("Rifiutata da {label}"),
+            None => "Rifiutata dall'utente".to_owned(),
+        };
+        self.inner.log_system_as(format!("{by}: {}", a.summary), Some(id.to_owned()), Some(who));
         self.inner.publish_queue();
         self.inner.notify_final(id);
         Ok(a)
@@ -1215,6 +1281,15 @@ impl Engine {
         let started = Instant::now();
         let r = self.inner.storage.test_connection(&handle.ctx()).await;
         connection_result(r, started)
+    }
+}
+
+/// «Mario via Telegram» for a decision that did not come from the app.
+fn via_label(who: &Decider) -> Option<String> {
+    match (&who.by, who.name.as_deref()) {
+        (DecidedBy::Telegram(_), Some(name)) => Some(format!("{} via Telegram", truncate(name, 64))),
+        (DecidedBy::Telegram(_), None) => Some("Telegram".to_owned()),
+        _ => None,
     }
 }
 

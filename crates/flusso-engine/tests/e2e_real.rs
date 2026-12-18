@@ -225,8 +225,13 @@ async fn real_stack_over_http() {
         // A relative path is taken from the workspace root (cargo runs tests in the crate dir).
         let dump = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(dump);
         let account = store.get_mail_account(&account.id).unwrap();
+        // Before the general samples: keys, actions, activity and settings then carry Telegram data.
+        let telegram = telegram_samples(&engine, &store).await;
         let samples = contract_samples(&engine, &store, &paths, &created, [&write_id, &del_id, &mk_id, &mail_id]);
         let mut samples = samples;
+        for (name, value) in telegram.as_object().unwrap() {
+            samples[name.as_str()] = value.clone();
+        }
         samples["MailAccount"] = serde_json::to_value(account).unwrap();
         samples["ConnectionTestResult"] = serde_json::to_value(folder_test).unwrap();
         samples["RuleFromActionResult"] = serde_json::to_value(&ruled).unwrap();
@@ -234,6 +239,144 @@ async fn real_stack_over_http() {
     }
 
     engine.stop().await;
+}
+
+/// Telegram entities as the backend serializes them (DESIGN section 11.12). No bot is contacted:
+/// approver, chat and messages are written to the store, and the `telegram_send_message` action
+/// is rejected by a Telegram approver through the same engine call the bot service uses.
+async fn telegram_samples(engine: &Engine, store: &Store) -> Value {
+    use flusso_core::models::{
+        Decider, Selector, TAG_TELEGRAM_ID, TagTargetKind, TelegramBot, TelegramChatAccess, TelegramChatKind,
+        TelegramConflictReason, TelegramConnection, TelegramDirection, TelegramLink, TelegramLinkFailure,
+        TelegramMessageKind, TelegramScope, TelegramStatus,
+    };
+    use flusso_core::store::NewTelegramMessage;
+
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00.000Z").unwrap().to_utc();
+    let bot = TelegramBot {
+        id: 123_456_789,
+        username: "flusso_test_bot".into(),
+        name: "Flusso".into(),
+        can_read_group_messages: Some(false),
+    };
+    store.set_telegram_bot(&bot).unwrap();
+    let (approver, _) = store.link_telegram_approver(555, 555, "Mario", Some("mario")).unwrap();
+    store.touch_telegram_approver(&approver.id).unwrap();
+    let approver = store.get_telegram_approver(&approver.id).unwrap();
+    store.link_telegram_approver(556, 556, "Anna", None).unwrap();
+    let chat = store
+        .observe_telegram_chat(-1_001_234_567_890, TelegramChatKind::Supergroup, "Famiglia", Some("famiglia"))
+        .unwrap();
+    let chat = store.set_telegram_chat_access(&chat.id, TelegramChatAccess::Allowed).unwrap();
+    store.set_tags_for_target(TagTargetKind::TelegramChat, &chat.id, &[TAG_TELEGRAM_ID.into()]).unwrap();
+    store.observe_telegram_chat(555, TelegramChatKind::Private, "Mario", None).unwrap();
+    let blocked = store.observe_telegram_chat(-7, TelegramChatKind::Channel, "Spam", None).unwrap();
+    store.set_telegram_chat_access(&blocked.id, TelegramChatAccess::Blocked).unwrap();
+    let incoming = NewTelegramMessage {
+        chat_id: chat.id.clone(),
+        tg_message_id: 1,
+        direction: TelegramDirection::In,
+        sender_tg_id: Some(77),
+        sender_name: Some("Anna".into()),
+        sender_username: Some("anna".into()),
+        sender_is_bot: false,
+        kind: TelegramMessageKind::Text,
+        text: "A che ora?".into(),
+        date: at,
+        reply_to_tg_message_id: None,
+        action_id: None,
+    };
+    let first = store.insert_telegram_message(&incoming).unwrap().unwrap();
+    store
+        .insert_telegram_message(&NewTelegramMessage {
+            tg_message_id: 2,
+            kind: TelegramMessageKind::Media,
+            text: String::new(),
+            sender_name: None,
+            sender_username: None,
+            reply_to_tg_message_id: Some(1),
+            ..incoming.clone()
+        })
+        .unwrap();
+
+    // A key with Telegram permissions proposes a message; an approver rejects it from Telegram.
+    let key = store
+        .create_api_key(&ApiKeyInput {
+            name: "Con Telegram".into(),
+            scopes: ApiKeyScopes {
+                allow_execute: true,
+                telegram: TelegramScope { chats: Selector::Only(vec![chat.id.clone()]), read: true, send: true },
+                ..ApiKeyScopes::default()
+            },
+            note: None,
+            expires_at: None,
+        })
+        .unwrap()
+        .key;
+    let ctx = flusso_engine::CallContext::new(key);
+    let queued = engine
+        .call_tool(&ctx, "telegram_send_message", json!({"chat": "Famiglia", "text": "Alle 20", "reply_to": first.id}))
+        .await
+        .unwrap();
+    assert_eq!(queued.structured["status"], "pending", "{}", queued.text);
+    let pending = store.get_action(queued.structured["action_id"].as_str().unwrap()).unwrap();
+    let rejected = engine.reject_as(&pending.id, &Decider::telegram(&approver), None).await.unwrap();
+    assert_eq!(rejected.decided_by_name.as_deref(), Some("Mario"));
+    let read = engine.call_tool(&ctx, "telegram_read_messages", json!({"chat": chat.id})).await.unwrap();
+    assert_eq!(read.structured["untrusted_content"], true, "{}", read.text);
+    assert_eq!(read.structured["count"], 2);
+
+    let link = TelegramLink {
+        code: "ABCD2345".into(),
+        url: "https://t.me/flusso_test_bot?start=ABCD2345".into(),
+        expires_at: at,
+        wrong_attempts: 1,
+    };
+    let (approvers, chats_allowed, chats_pending) = store.telegram_counts().unwrap();
+    let status = |connection: TelegramConnection| TelegramStatus {
+        connection,
+        bot: Some(bot.clone()),
+        approvers,
+        chats_allowed,
+        chats_pending,
+        link: None,
+        link_failure: None,
+        needs_review: false,
+    };
+    let statuses = vec![
+        TelegramStatus { bot: None, ..status(TelegramConnection::NotConfigured) },
+        status(TelegramConnection::Disabled),
+        status(TelegramConnection::Connecting),
+        TelegramStatus { link: Some(link.clone()), ..status(TelegramConnection::Online { since: at }) },
+        status(TelegramConnection::Offline {
+            error: "cannot reach Telegram: connection failed".into(),
+            retry_at: Some(at),
+        }),
+        status(TelegramConnection::Offline { error: "Telegram did not answer in time".into(), retry_at: None }),
+        status(TelegramConnection::Unauthorized),
+        status(TelegramConnection::Conflict { reason: TelegramConflictReason::OtherConsumer }),
+        status(TelegramConnection::Conflict { reason: TelegramConflictReason::Webhook }),
+        TelegramStatus {
+            link_failure: Some(TelegramLinkFailure::Expired),
+            needs_review: true,
+            ..status(TelegramConnection::Stopped)
+        },
+        TelegramStatus {
+            link_failure: Some(TelegramLinkFailure::TooManyAttempts),
+            ..status(TelegramConnection::Online { since: at })
+        },
+    ];
+    json!({
+        "TelegramStatus[]": statuses,
+        "TelegramBot": bot,
+        "TelegramLink": link,
+        "TelegramApprover[]": store.list_telegram_approvers().unwrap(),
+        "TelegramChat[]": store.list_telegram_chats().unwrap(),
+        "Page<TelegramMessage>": store.list_telegram_messages(&chat.id, None, None, None).unwrap(),
+        "TelegramPreview": pending.preview,
+        // decided_by `telegram:<id>` with the approver's name
+        "Action": rejected,
+    })
 }
 
 /// JSON of the main entities, keyed by the TypeScript type they must satisfy.

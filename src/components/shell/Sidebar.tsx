@@ -2,7 +2,8 @@ import { ArrowUpCircle, Monitor, Moon, PanelLeftClose, PanelLeftOpen, Pause, Pla
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n";
 import { navigate, useRoute } from "@/lib/router";
-import { useActionCounts, useServerStatus, useUpdateStatus } from "@/lib/api/hooks";
+import { useActionCounts, useServerStatus, useTelegramStatus, useUpdateStatus } from "@/lib/api/hooks";
+import { isConfigured, needsAttention } from "@/lib/telegram";
 import { isInstalling, offeredVersion, progressFraction, progressPercent, showsAffordance } from "@/lib/updates";
 import { useServerPause, useThemeControl } from "@/lib/controls";
 import { setUi } from "@/lib/ui-store";
@@ -13,15 +14,22 @@ import { BrandMark, Wordmark } from "./brand";
 import { NAV_GROUPS, SETTINGS_ITEM, type NavItem } from "./nav";
 
 export function Sidebar({ collapsed, onToggleCollapsed }: { collapsed: boolean; onToggleCollapsed: () => void }) {
-  const { t } = useT();
+  const { t, tn } = useT();
   const { page } = useRoute();
   const { data: counts } = useActionCounts();
   const pending = counts?.pending ?? 0;
+  const { data: telegram } = useTelegramStatus();
+  // Telegram: a red dot when the bot needs the user, a neutral count of the chats to review
+  // (amber stays reserved for the actions waiting in the queue).
+  const telegramAlert = needsAttention(telegram);
+  const telegramNew = isConfigured(telegram) ? (telegram?.chats_pending ?? 0) : 0;
 
   const item = (it: NavItem) => {
     const active = page === it.page;
     const Icon = it.icon;
     const badge = it.page === "queue" ? pending : 0;
+    const alert = it.page === "telegram" && telegramAlert;
+    const extra = it.page === "telegram" && !telegramAlert ? telegramNew : 0;
     const link = (
       <a
         key={it.page}
@@ -39,20 +47,35 @@ export function Sidebar({ collapsed, onToggleCollapsed }: { collapsed: boolean; 
       >
         <Icon className={cn("size-4 shrink-0", active ? "text-primary" : "text-fg-subtle group-hover:text-fg-muted")} strokeWidth={2} />
         {collapsed ? (
-          badge > 0 ? <span className="absolute top-1 right-1 size-2 rounded-full bg-pending ring-2 ring-sidebar" aria-hidden /> : null
+          badge > 0 ? (
+            <span className="absolute top-1 right-1 size-2 rounded-full bg-pending ring-2 ring-sidebar" aria-hidden />
+          ) : alert ? (
+            <span className="absolute top-1 right-1 size-2 rounded-full bg-danger ring-2 ring-sidebar" aria-hidden />
+          ) : extra > 0 ? (
+            <span className="absolute top-1 right-1 size-2 rounded-full bg-fg-subtle ring-2 ring-sidebar" aria-hidden />
+          ) : null
         ) : (
           <>
             <span className="flex-1 truncate">{t(it.label)}</span>
             {badge > 0 ? (
               <CountBadge count={badge} tone="pending" />
             ) : null}
+            {alert ? <span className="mr-1 size-2 shrink-0 rounded-full bg-danger" aria-hidden /> : null}
+            {extra > 0 ? <CountBadge count={extra} tone="neutral" /> : null}
           </>
         )}
         {badge > 0 ? <span className="sr-only">{t("nav.pendingCount", { count: badge })}</span> : null}
+        {alert ? <span className="sr-only">{t("nav.telegramAttention")}</span> : null}
+        {extra > 0 ? <span className="sr-only">{tn("nav.telegramNewChats", extra)}</span> : null}
       </a>
     );
     return collapsed ? (
-      <Tooltip key={it.page} content={badge > 0 ? `${t(it.label)} · ${badge}` : t(it.label)} shortcut={`mod+${it.digit}`} side="right">
+      <Tooltip
+        key={it.page}
+        content={badge > 0 ? `${t(it.label)} · ${badge}` : alert ? t("nav.telegramAttention") : extra > 0 ? `${t(it.label)} · ${tn("nav.telegramNewChats", extra)}` : t(it.label)}
+        shortcut={`mod+${it.digit}`}
+        side="right"
+      >
         {link}
       </Tooltip>
     ) : (

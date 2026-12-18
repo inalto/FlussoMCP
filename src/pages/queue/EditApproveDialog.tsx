@@ -7,7 +7,7 @@ import { invoke, errorMessage } from "@/lib/api";
 import { useDebounced } from "@/lib/hooks";
 import { prettyJson } from "@/lib/format";
 import type { Action, JsonValue } from "@/lib/api/types";
-import { Button, Dialog, DiffView, FormField, Input, KbdCombo, SegmentedControl, Skeleton, Textarea, makeUnifiedDiff } from "@/components/ui";
+import { Button, Dialog, DiffView, FormField, Input, KbdCombo, SegmentedControl, Skeleton, Switch, Textarea, makeUnifiedDiff } from "@/components/ui";
 import { PreviewView } from "./previews";
 import {
   addressesToText,
@@ -18,6 +18,8 @@ import {
   invalidAddresses,
   isTransientError,
   isObject,
+  TELEGRAM_TEXT_MAX,
+  textLength,
   textToAddresses,
   withEditedBody,
   type JsonObject,
@@ -129,6 +131,8 @@ export function EditApproveDialog({ action, open, onOpenChange, onConfirm }: Edi
               <EmailEditor tool={action.tool} original={action.args as JsonObject} args={args} onChange={setArgs} />
             ) : kind === "file" && isObject(args) ? (
               <FileEditor args={args} onChange={setArgs} />
+            ) : kind === "telegram" && isObject(args) ? (
+              <TelegramEditor chatTitle={action.preview?.type === "telegram" ? action.preview.chat_title : null} args={args} onChange={setArgs} />
             ) : (
               <FormField label={t("edit.json")} htmlFor="edit-json" error={jsonError} hint={t("edit.jsonHint")} className="flex-1">
                 <Textarea
@@ -300,6 +304,46 @@ function FileEditor({ args, onChange }: { args: JsonObject; onChange: (a: JsonOb
           }}
         />
       </FormField>
+    </>
+  );
+}
+
+/** Text of a Telegram message. The chat is fixed: a wrong destination is a reason to reject. */
+function TelegramEditor({ chatTitle, args, onChange }: { chatTitle: string | null; args: JsonObject; onChange: (a: JsonObject) => void }) {
+  const { t } = useT();
+  const text = String(args.text ?? "");
+  const count = textLength(text);
+  const error = text.trim() === "" ? t("edit.tgTextRequired") : count > TELEGRAM_TEXT_MAX ? t("edit.tgTooLong", { max: TELEGRAM_TEXT_MAX }) : undefined;
+  return (
+    <>
+      {/* Not a field: nothing to type, and the focus must start on the text. */}
+      <div className="flex flex-col gap-1.5">
+        <p className="text-sm font-medium text-fg-muted">{t("edit.tgChat")}</p>
+        <p className="selectable truncate rounded-md border border-border bg-surface-2 px-2.5 py-1.5 text-base text-fg">{chatTitle ?? String(args.chat ?? "")}</p>
+        <p className="text-sm text-fg-subtle">{t("edit.tgChatHint")}</p>
+      </div>
+      <FormField
+        label={t("edit.tgText")}
+        htmlFor="edit-tg-text"
+        error={error}
+        aside={<span className={cn("tabular", count > TELEGRAM_TEXT_MAX ? "text-danger-fg" : "text-fg-subtle")}>{t("edit.tgCount", { count, max: TELEGRAM_TEXT_MAX })}</span>}
+        className="flex-1"
+      >
+        <Textarea id="edit-tg-text" value={text} invalid={!!error} className="min-h-[280px] flex-1" onChange={(e) => onChange({ ...args, text: e.target.value })} />
+      </FormField>
+      <Switch
+        size="sm"
+        checked={args.silent === true}
+        label={t("edit.tgSilent")}
+        description={t("tg.silentHint")}
+        onCheckedChange={(v) => {
+          // Keep the shape the AI sent: no `silent: false` where the key was absent.
+          const next = { ...args };
+          if (v) next.silent = true;
+          else if ("silent" in args) next.silent = false;
+          onChange(next);
+        }}
+      />
     </>
   );
 }

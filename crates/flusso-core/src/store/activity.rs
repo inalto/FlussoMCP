@@ -3,12 +3,13 @@
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
-use super::{Store, clamp_limit, col_enum, col_ts, like_pattern};
+use super::{Store, clamp_limit, col_enum, col_enum_opt, col_ts, like_pattern};
 use crate::error::{CoreError, Result};
 use crate::models::{ActivityEntry, ActivityFilter, NewActivity, Page};
 use crate::util::{Timestamp, new_id, now, ts_to_sql};
 
-const COLS: &str = "id, ts, api_key_id, api_key_name, kind, tool, summary, ok, error, duration_ms, action_id";
+const COLS: &str =
+    "id, ts, api_key_id, api_key_name, kind, tool, summary, ok, error, duration_ms, action_id, origin, actor";
 
 fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<ActivityEntry> {
     Ok(ActivityEntry {
@@ -23,6 +24,8 @@ fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<ActivityEntry> {
         error: r.get("error")?,
         duration_ms: r.get::<_, Option<i64>>("duration_ms")?.map(|d| d.max(0) as u64),
         action_id: r.get("action_id")?,
+        origin: col_enum_opt(r, "origin")?,
+        actor: r.get("actor")?,
     })
 }
 
@@ -41,10 +44,12 @@ impl Store {
             error: new.error.clone(),
             duration_ms: new.duration_ms,
             action_id: new.action_id.clone(),
+            origin: new.origin,
+            actor: new.actor.clone(),
         };
         self.with_conn(|c| {
             c.execute(
-                &format!("INSERT INTO activity({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
+                &format!("INSERT INTO activity({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
                 params![
                     entry.id,
                     ts_to_sql(&entry.ts),
@@ -56,7 +61,9 @@ impl Store {
                     entry.ok,
                     entry.error,
                     entry.duration_ms.map(|d| d.min(i64::MAX as u64) as i64),
-                    entry.action_id
+                    entry.action_id,
+                    entry.origin.map(|o| o.as_str()),
+                    entry.actor
                 ],
             )?;
             Ok(())
@@ -97,13 +104,17 @@ impl Store {
             where_.push("action_id = ?".into());
             args.push(SqlValue::Text(a.clone()));
         }
+        if let Some(o) = filter.origin {
+            where_.push("origin = ?".into());
+            args.push(SqlValue::Text(o.as_str().into()));
+        }
         if let Some(q) = filter.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
             where_.push(
                 "(summary LIKE ? ESCAPE '\\' OR tool LIKE ? ESCAPE '\\' OR error LIKE ? ESCAPE '\\' \
-                 OR api_key_name LIKE ? ESCAPE '\\')"
+                 OR api_key_name LIKE ? ESCAPE '\\' OR actor LIKE ? ESCAPE '\\')"
                     .into(),
             );
-            args.extend(std::iter::repeat_n(SqlValue::Text(like_pattern(q)), 4));
+            args.extend(std::iter::repeat_n(SqlValue::Text(like_pattern(q)), 5));
         }
         if let Some(t) = &filter.since {
             where_.push("ts >= ?".into());
@@ -140,7 +151,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ActivityKind;
+    use crate::models::{ActivityKind, ActivityOrigin};
     use crate::store::test_util::store;
 
     fn entry(kind: ActivityKind, tool: &str, ok: bool) -> NewActivity {
@@ -154,6 +165,8 @@ mod tests {
             error: (!ok).then(|| "boom".into()),
             duration_ms: Some(12),
             action_id: None,
+            origin: None,
+            actor: None,
         }
     }
 
@@ -180,7 +193,17 @@ mod tests {
         let p = s.list_activity(&ActivityFilter { limit: Some(1), ..Default::default() }).unwrap();
         assert_eq!((p.items.len(), p.total, p.limit), (1, 3, 1));
 
-        assert_eq!(s.purge_activity_before(now() + chrono::Duration::seconds(1)).unwrap(), 3);
+        // origin and actor (rows caused from Telegram)
+        let mut t = entry(ActivityKind::Execute, "mail_send", true);
+        t.origin = Some(ActivityOrigin::Telegram);
+        t.actor = Some("Mario".into());
+        let t = s.insert_activity(&t).unwrap();
+        assert_eq!(s.get_activity(&t.id).unwrap(), t);
+        assert_eq!(f(ActivityFilter { origin: Some(ActivityOrigin::Telegram), ..Default::default() }), 1);
+        assert_eq!(f(ActivityFilter { search: Some("mario".into()), ..Default::default() }), 1);
+        assert_eq!(s.get_activity(&e.id).unwrap().origin, None);
+
+        assert_eq!(s.purge_activity_before(now() + chrono::Duration::seconds(1)).unwrap(), 4);
         assert_eq!(f(ActivityFilter::default()), 0);
     }
 }

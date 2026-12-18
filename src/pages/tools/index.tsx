@@ -19,7 +19,7 @@ interface Group {
   tools: ToolInfo[];
 }
 
-const AREAS: ToolFamily[] = ["email", "file", "system", "other"];
+const AREAS: ToolFamily[] = ["email", "file", "telegram", "system", "other"];
 
 export default function ToolsPage() {
   const { t, language } = useT();
@@ -55,6 +55,7 @@ export default function ToolsPage() {
       const label: Record<ToolFamily, string> = {
         email: lt("area.email"),
         file: lt("area.file"),
+        telegram: lt("area.telegram"),
         system: lt("area.system"),
         other: lt("area.other"),
       };

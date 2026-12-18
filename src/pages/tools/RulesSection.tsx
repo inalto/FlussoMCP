@@ -3,7 +3,7 @@ import { AlertTriangle, Repeat, Trash2 } from "lucide-react";
 import { ruleRiskKey, ruleScopeKey } from "@/lib/rules";
 import { useT, useLocalT } from "@/i18n";
 import { errorMessage } from "@/lib/api";
-import { useApiKeys, useApiMutation, useFolders, useMailAccounts } from "@/lib/api/hooks";
+import { useApiKeys, useApiMutation, useFolders, useMailAccounts, useTelegramChats } from "@/lib/api/hooks";
 import type { AutoRule } from "@/lib/api/types";
 import { formatRelative } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
@@ -20,6 +20,8 @@ export function RulesSection({ rules }: { rules: AutoRule[] }) {
   const { data: keys } = useApiKeys();
   const { data: folders } = useFolders();
   const { data: accounts } = useMailAccounts();
+  const hasChatRule = (rules ?? []).some((x) => x.resource_kind === "telegram_chat");
+  const { data: chats } = useTelegramChats({ enabled: hasChatRule });
   const [toDelete, setToDelete] = useState<AutoRule | null>(null);
 
   const toggle = useApiMutation("auto_rule_set_enabled", {
@@ -39,10 +41,12 @@ export function RulesSection({ rules }: { rules: AutoRule[] }) {
         where = lt("rules.onFolder", { name: folders?.find((f) => f.id === rule.resource_id)?.name ?? lt("rules.missing") });
       } else if (rule.resource_kind === "mail_account") {
         where = lt("rules.onAccount", { name: accounts?.find((a) => a.id === rule.resource_id)?.name ?? lt("rules.missing") });
+      } else if (rule.resource_kind === "telegram_chat") {
+        where = lt("rules.onChat", { name: chats?.find((c) => c.id === rule.resource_id)?.title ?? lt("rules.missing") });
       }
       return { who, where };
     };
-  }, [keys, folders, accounts, lt]);
+  }, [keys, folders, accounts, chats, lt]);
 
   const hitsText = (n: number) => (n === 0 ? lt("rules.hits.zero") : n === 1 ? lt("rules.hits.one") : lt("rules.hits.other", { count: n }));
 

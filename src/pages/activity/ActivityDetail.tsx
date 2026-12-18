@@ -8,7 +8,7 @@ import type { ActivityEntry } from "@/lib/api/types";
 import { Badge, Button, CopyButton, IconButton, Sheet } from "@/components/ui";
 import { cn } from "@/lib/cn";
 import { activityMessages } from "./messages";
-import { KindBadge, kindIcon } from "./parts";
+import { KindBadge, OriginBadge, kindIcon } from "./parts";
 
 interface Props {
   entry: ActivityEntry | null;
@@ -97,6 +97,14 @@ export function ActivityDetail({ entry, onClose, onPrev, onNext }: Props) {
                 <span className="text-fg-subtle">{lt("noKey")}</span>
               )}
             </Row>
+            {entry.origin === "telegram" ? (
+              <Row label={lt("fieldOrigin")}>
+                <span className="flex flex-col items-start gap-1">
+                  <OriginBadge actor={entry.actor} className="max-w-full" />
+                  <span className="text-sm text-fg-subtle">{lt("originHint")}</span>
+                </span>
+              </Row>
+            ) : null}
             <Row label={lt("fieldDuration")}>
               {entry.duration_ms !== null ? (
                 <span className="tabular text-fg">{formatDuration(entry.duration_ms, language)}</span>

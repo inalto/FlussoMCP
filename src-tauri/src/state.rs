@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use flusso_core::{DataPaths, SecretVault, Store};
 use flusso_engine::Engine;
 use flusso_files::{GdriveAuthorized, OAuthFlows};
+use flusso_telegram::TelegramService;
 
 use crate::error::{CmdError, CmdResult};
 
@@ -20,6 +21,8 @@ pub struct Core {
     pub store: Store,
     pub vault: SecretVault,
     pub engine: Engine,
+    /// The Telegram bot: approvals from the phone and the chats exposed to the AI.
+    pub telegram: TelegramService,
     pub oauth: OAuthFlows,
     /// Google authorizations completed by `gdrive_oauth_complete`, keyed by flow id, until a
     /// folder create / update / test consumes them. Tokens never reach the UI.
@@ -28,7 +31,16 @@ pub struct Core {
 
 impl Core {
     pub fn new(paths: DataPaths, store: Store, vault: SecretVault, engine: Engine) -> Self {
-        Self { paths, store, vault, engine, oauth: OAuthFlows::new(), gdrive_authorized: Mutex::new(HashMap::new()) }
+        let telegram = crate::telegram::build(&engine, &vault);
+        Self {
+            paths,
+            store,
+            vault,
+            engine,
+            telegram,
+            oauth: OAuthFlows::new(),
+            gdrive_authorized: Mutex::new(HashMap::new()),
+        }
     }
 
     fn gdrive_map(&self) -> MutexGuard<'_, HashMap<String, (Instant, GdriveAuthorized)>> {

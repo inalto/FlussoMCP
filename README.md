@@ -41,6 +41,9 @@ L'auto-approvazione si può attivare in modo mirato, per un tempo limitato.
   giornaliero con rotazione e ripristino. Nell'esportazione i segreti sono esclusi, salvo passphrase.
 - **Interfaccia**: italiano e inglese, tema chiaro e scuro seguendo il sistema, palette comandi `Ctrl/Cmd+K`,
   icona nella tray con segnalazione delle azioni in attesa, chiusura della finestra che lascia l'app nella tray.
+- **Telegram**: un bot tuo ti avvisa delle azioni in attesa e ti fa approvare o rifiutare dal telefono; se lo
+  permetti, l'IA può leggere le chat che scegli e proporre messaggi, che partono solo dopo la tua approvazione
+  (vedi [Telegram](#telegram)).
 - **Aggiornamenti approvati da te**: l'app avvisa quando su GitHub c'è una nuova release e si aggiorna solo quando
   premi «Aggiorna e riavvia» (vedi [Aggiornamenti](#aggiornamenti)).
 
@@ -80,6 +83,63 @@ L'auto-approvazione si può attivare in modo mirato, per un tempo limitato.
   nell'app. Le build locali (`npm run tauri build`) non creano
   pacchetti di aggiornamento e non richiedono la chiave privata: `createUpdaterArtifacts` è attivo solo in
   `src-tauri/tauri.release.conf.json`.
+
+## Telegram
+
+FlussoMCP non usa un bot condiviso: ne crei uno tuo, e solo la tua copia dell'app ne conosce il token.
+
+**Creare il bot**
+
+1. In Telegram apri la chat con **@BotFather** (quello con la spunta di verifica) e invia `/newbot`.
+2. Scegli un nome e uno username che finisca per `bot`. BotFather risponde con il **token**.
+3. In FlussoMCP incolla il token nella configurazione di Telegram. L'app controlla che il bot risponda, salva il
+   token cifrato e non lo mostra più.
+4. Collega te stesso come approvatore: l'app genera un codice monouso (8 caratteri, valido 10 minuti) da inviare
+   al bot, anche con un link. Si possono collegare al massimo 5 approvatori.
+
+**Nell'app** tutto sta nella pagina **Telegram** (`Ctrl/⌘+0`), in tre schede. *Approvazioni*:
+approvatori (aggiungi con QR o codice, rimuovi), quanto mostrare nei messaggi con un esempio dal vivo. *Chat per
+l'IA*: le chat nuove da autorizzare o bloccare, quelle autorizzate con i loro tag, i messaggi salvati (che puoi
+leggere e cancellare) e i giorni di conservazione. *Bot*: interruttore generale («Bot attivo»), stato del collegamento, messaggio di prova,
+sostituzione del token, scollegamento. Se il bot smette di funzionare (token revocato, bot usato da un altro programma, rete
+assente) la pagina lo dice in alto e la voce di menu mostra un pallino rosso.
+
+**Approvazioni dal telefono**: per ogni azione in attesa il bot manda un messaggio con «Approva» e «Rifiuta» (al più
+tre messaggi al minuto: quando le azioni sono di più arrivano insieme, in un elenco). Di un'email il messaggio
+mostra tutti i destinatari (A, Cc, Ccn); se sono troppi per starci, da Telegram si può solo rifiutare. I pulsanti valgono una volta sola, solo per l'approvatore che li ha ricevuti e solo
+finché l'azione è in attesa; chi non è collegato non ottiene risposta. Comandi: `/pending`, `/status`, `/pause`,
+`/resume`, `/help`. Ogni decisione presa da Telegram compare nel registro delle attività con il nome di chi l'ha
+presa.
+
+**L'IA e le chat**: una chat (privata, gruppo o canale) in cui il bot riceve messaggi compare nell'app come «in
+attesa» e resta invisibile all'IA finché non la consenti. Una chiave API vede le chat solo se glielo permetti, con
+lettura e invio separati. `telegram_send_message` è sempre un'azione da approvare. Nei gruppi, con la *privacy mode*
+predefinita di BotFather, il bot riceve solo i comandi e le risposte dirette a lui.
+
+**Privacy**
+
+- Le chat con un bot **non sono cifrate end-to-end**: tutto ciò che il bot invia o riceve passa dai server di
+  Telegram. Con il livello di dettaglio dei messaggi di approvazione scegli quanto mostrare (minimo, riepilogo,
+  anteprima): con «anteprima» parti di email e file escono dal tuo computer.
+- I messaggi delle chat consentite sono conservati nel database locale per il numero di giorni che imposti
+  (30 per default) e poi cancellati; bloccare una chat cancella subito i suoi messaggi.
+- Ciò che arriva da una chat è testo scritto da altri: l'IA lo riceve marcato come contenuto non attendibile, e
+  qualunque azione ne derivi passa comunque dalla coda di approvazione.
+- Il token sta solo nell'archivio cifrato dei segreti: non è nei log, non torna all'interfaccia e
+  nell'esportazione entra solo se scegli una passphrase. Dopo un import o un ripristino il bot resta spento finché
+  non hai ricontrollato approvatori e chat.
+
+**Se il token è compromesso** (incollato per errore in una chat, in uno screenshot, in un repository): chi lo
+possiede può leggere i messaggi diretti al bot e scrivere a suo nome, ma non può approvare azioni, perché i
+pulsanti sono verificati dall'app. Fai così:
+
+1. In @BotFather invia `/revoke`, scegli il bot e ottieni un token nuovo: quello vecchio smette subito di funzionare.
+2. In FlussoMCP inserisci il token nuovo (lo stesso bot viene riconosciuto, approvatori e chat restano).
+3. Controlla nel registro delle attività le decisioni prese da Telegram e, se hai dubbi, scollega e ricollega gli
+   approvatori.
+
+Se l'app segnala un **conflitto**, un altro programma sta usando lo stesso token (un'altra copia di FlussoMCP o un
+webhook): un bot può avere un solo lettore alla volta.
 
 ## Come si connette un client MCP
 
@@ -128,6 +188,9 @@ valida, il client riceve un errore JSON-RPC che spiega cosa controllare; i log d
   master sta nel portachiavi di sistema (Credential Manager, Keychain, Secret Service) con ripiego su un file
   `master.key` con permessi 0600 nella cartella dati. Né il database né i backup contengono segreti in chiaro, e
   i segreti non finiscono nei log.
+- **Telegram**: il token del bot sta solo nell'archivio dei segreti; decide solo chi è stato collegato con un
+  codice monouso, con pulsanti monouso legati a un'azione e a un approvatore; le chat sono invisibili all'IA finché
+  non le consenti, e inviare un messaggio richiede sempre l'approvazione.
 - **Percorsi sicuri**: `..`, percorsi assoluti e link simbolici che escono dalla radice di una cartella vengono
   rifiutati; le cartelle in sola lettura bloccano le scritture anche a livello di backend.
 
@@ -186,7 +249,9 @@ su database e cartelle temporanee, la sicurezza dei percorsi e il ponte `flusso-
 prova. L'integrazione con IMAP/SMTP, Nextcloud e Google Drive è coperta da test unitari sulla logica (parsing,
 costruzione dei messaggi, percorsi) ma **non ancora verificata contro server reali**. Dell'aggiornamento automatico sono
 testate la logica (stati, versione saltata, confronto delle versioni, rilevamento di deb/rpm) e l'interfaccia sul mock;
-un'installazione vera si verifica solo con una release pubblicata. La compilazione è prevista su
+un'installazione vera si verifica solo con una release pubblicata. L'integrazione Telegram è testata con un client
+finto e con un server HTTP locale (mappa degli errori, token mai presente in errori e log), **mai contro la vera
+Bot API**: il primo collegamento con un bot reale è la verifica che manca. La compilazione è prevista su
 Windows, Linux e macOS in CI.
 
 ## Struttura del repository
@@ -198,6 +263,7 @@ crates/flusso-mail/        backend email (IMAP + SMTP)
 crates/flusso-files/       backend cartelle (locale, WebDAV, Google Drive) e OAuth Google
 crates/flusso-engine/      catalogo strumenti, motore di approvazione, linee guida, server MCP HTTP
 crates/flusso-bridge/      ponte stdio <-> HTTP per client solo-stdio
+crates/flusso-telegram/    client della Bot API e servizio del bot (approvazioni, chat, messaggi)
 src-tauri/                 app desktop: comandi Tauri, tray, notifiche, avvio del server
 src/                       interfaccia React + TypeScript
 assets/                    kit di brand (marchio, icone, font)

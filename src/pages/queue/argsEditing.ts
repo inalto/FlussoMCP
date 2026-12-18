@@ -11,7 +11,16 @@ export function isObject(v: JsonValue | undefined | null): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-export type EditorKind = "email" | "file" | "json";
+export type EditorKind = "email" | "file" | "telegram" | "json";
+
+/** Longest text Telegram accepts in one message, in UTF-16 code units (an emoji counts two). */
+export const TELEGRAM_TEXT_MAX = 4096;
+
+/** Length of a text the way Telegram (and the engine) count it: UTF-16 code units, which is
+ *  what `length` gives. Counting code points would accept 3000 emoji that Telegram refuses. */
+export function textLength(text: string): number {
+  return text.length;
+}
 
 const BODY_KEYS = ["body", "body_text", "text"] as const;
 
@@ -45,6 +54,7 @@ export function editorKind(tool: string, args: JsonValue): EditorKind {
   if (!isObject(args)) return "json";
   if ((tool === "mail_send" || tool === "mail_save_draft" || tool === "mail_reply") && bodyKey(args)) return "email";
   if (tool === "files_write" && typeof args.content === "string" && typeof args.path === "string") return "file";
+  if (tool === "telegram_send_message" && typeof args.text === "string") return "telegram";
   return "json";
 }
 

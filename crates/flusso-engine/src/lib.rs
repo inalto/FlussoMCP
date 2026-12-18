@@ -10,7 +10,8 @@
 //! - [`server`]: `POST /mcp` (JSON-RPC 2.0, batches), `GET /health`, bearer auth, Origin check.
 //!
 //! The engine depends only on `flusso-core`: mail and storage arrive as
-//! `Arc<dyn MailBackend>` / `Arc<dyn StorageBackend>`.
+//! `Arc<dyn MailBackend>` / `Arc<dyn StorageBackend>`, the Telegram client as
+//! `Arc<dyn TelegramApi>` through [`Engine::set_telegram`].
 
 pub mod access;
 pub mod args;
@@ -25,8 +26,8 @@ pub mod server;
 
 pub use access::{Availability, CallContext, ToolView};
 pub use engine::{
-    ACTIVITY_RETENTION_DAYS, APPROVALS_HELD, CallError, Engine, HOUSEKEEPING_INTERVAL, ToolResult, action_status_json,
-    decide,
+    ACTIVITY_RETENTION_DAYS, APPROVALS_HELD, CallError, Engine, HOUSEKEEPING_INTERVAL, TELEGRAM_MAX_MESSAGES_PER_CHAT,
+    TELEGRAM_NOTICE_RETENTION_DAYS, ToolResult, action_status_json, decide,
 };
 pub use error::ToolError;
 pub use server::{ServerHandle, serve};

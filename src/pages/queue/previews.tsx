@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertOctagon, AlertTriangle, ArrowRight, Columns2, CornerUpLeft, FileWarning, Paperclip, Rows3, WrapText } from "lucide-react";
+import { AlertOctagon, AlertTriangle, ArrowRight, BellOff, Bot, Columns2, CornerUpLeft, FileWarning, Megaphone, Paperclip, Rows3, User, Users, WrapText } from "lucide-react";
+import { useTelegramChats } from "@/lib/api/hooks";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n";
 import { formatBytes } from "@/lib/format";
 import { useLocalPref } from "@/lib/hooks";
-import type { ActionPreview, EmailPreview, FilePreview, MailAddress, OperationPreview } from "@/lib/api/types";
+import type { ActionPreview, EmailPreview, FilePreview, MailAddress, OperationPreview, TelegramPreview } from "@/lib/api/types";
+import { duplicateTitles, initials } from "@/lib/telegram";
 import { Badge, DiffStat, DiffView, IconButton, SegmentedControl, parseUnifiedDiff } from "@/components/ui";
 
 export function PreviewView({ preview }: { preview: ActionPreview }) {
@@ -15,7 +17,84 @@ export function PreviewView({ preview }: { preview: ActionPreview }) {
       return <FilePreviewView preview={preview} />;
     case "operation":
       return <OperationPreviewView preview={preview} />;
+    case "telegram":
+      return <TelegramPreviewView preview={preview} />;
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Telegram message: the chat it goes to and the exact text, as a chat bubble
+// ---------------------------------------------------------------------------------------------
+
+const TG_KIND_ICON = { private: User, group: Users, supergroup: Users, channel: Megaphone } as const;
+
+export function TelegramPreviewView({ preview }: { preview: TelegramPreview }) {
+  const { t, tn } = useT();
+  const KindIcon = TG_KIND_ICON[preview.chat_kind];
+  // The name is the one the user allowed; whoever is on the other side may have renamed the
+  // chat since, or another chat may carry the same name: say so, with what does not change.
+  const chats = useTelegramChats().data ?? [];
+  const chat = chats.find((c) => c.id === preview.chat_id);
+  const username = chat?.username ?? preview.chat_username;
+  const twin = duplicateTitles(chats.filter((c) => c.access === "allowed" || c.id === preview.chat_id)).has(preview.chat_id);
+  return (
+    <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-xs">
+      <header className="flex items-center gap-3 border-b border-border px-5 py-3">
+        <span aria-hidden className="flex size-9 shrink-0 items-center justify-center rounded-full bg-telegram-soft font-display text-sm font-bold text-telegram-fg">
+          {initials(preview.chat_title)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className="selectable truncate font-display text-md font-bold text-fg">{preview.chat_title}</h3>
+          <p className="flex items-center gap-1.5 text-sm text-fg-subtle">
+            <KindIcon className="size-3.5 shrink-0" aria-hidden />
+            <span className="min-w-0 truncate">
+              {t(`tg.kind.${preview.chat_kind}`)}
+              {username ? <span className="selectable font-mono"> · @{username}</span> : null}
+              <span className="selectable font-mono"> · {t("tg.id", { id: preview.chat_tg_id })}</span>
+            </span>
+          </p>
+        </div>
+        {preview.silent ? (
+          <Badge tone="neutral" size="sm" icon={<BellOff />} title={t("tg.silentHint")} className="shrink-0">
+            {t("tg.silent")}
+          </Badge>
+        ) : null}
+        <Badge tone="outline" size="sm" className="shrink-0">
+          {t("tg.message")}
+        </Badge>
+      </header>
+      {chat?.live_title || twin ? (
+        <p role="alert" className="flex items-start gap-2 border-b border-pending-border bg-pending-soft px-5 py-2.5 text-sm text-pending-fg">
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <span>
+            {chat?.live_title ? t("tg.renamed", { name: chat.live_title }) : null}
+            {chat?.live_title && twin ? " " : null}
+            {twin ? t("tg.duplicate") : null}
+          </span>
+        </p>
+      ) : null}
+      <div className="flex flex-col items-end gap-2 bg-surface-2 px-5 py-5">
+        <div className="flex max-w-[min(560px,92%)] flex-col gap-1.5 rounded-2xl rounded-br-sm bg-telegram-soft px-4 py-3">
+          <p className="flex items-center gap-1.5 text-xs font-bold text-telegram-fg">
+            <Bot className="size-3.5" aria-hidden />
+            {t("tg.fromBot")}
+          </p>
+          {preview.reply_to ? (
+            <div className="border-l-2 border-telegram pl-2.5 text-sm">
+              <p className="flex items-center gap-1 font-medium text-telegram-fg">
+                <CornerUpLeft className="size-3" aria-hidden />
+                {preview.reply_to.sender ? t("tg.replyTo", { sender: preview.reply_to.sender }) : t("tg.replyToUnknown")}
+              </p>
+              <p className="selectable line-clamp-2 break-words text-fg-muted">{preview.reply_to.excerpt}</p>
+            </div>
+          ) : null}
+          <p className="selectable text-[14px] leading-[1.6] break-words whitespace-pre-wrap text-fg">{preview.text}</p>
+        </div>
+        <p className="text-xs text-fg-subtle tabular">{tn("tg.chars", preview.text.length)}</p>
+      </div>
+      <p className="border-t border-border px-5 py-2.5 text-sm text-fg-subtle">{t("tg.exact")}</p>
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------------------------

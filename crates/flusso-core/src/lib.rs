@@ -8,6 +8,7 @@
 //! - [`secrets`]: the [`SecretVault`] (XChaCha20-Poly1305, master key in the OS keychain or file);
 //! - [`config`]: export / import of the configuration, backups and restore;
 //! - [`backend`]: [`MailBackend`] / [`StorageBackend`] traits and their types;
+//! - [`telegram`]: the [`TelegramApi`] trait and its wire types (the HTTP client lives in `flusso-telegram`);
 //! - [`events`]: [`AppEvent`] and the broadcast [`EventBus`];
 //! - [`paths`]: data directory layout ([`DataPaths`]).
 
@@ -19,6 +20,7 @@ pub mod models;
 pub mod paths;
 pub mod secrets;
 pub mod store;
+pub mod telegram;
 pub mod util;
 
 pub use backend::{BackendError, BackendResult, MailBackend, SecretSink, StorageBackend, StorageCtx};
@@ -27,6 +29,7 @@ pub use events::{AppEvent, EventBus};
 pub use paths::DataPaths;
 pub use secrets::{SecretVault, VaultSecretSink};
 pub use store::Store;
+pub use telegram::{TelegramApi, TgError, TgResult};
 pub use util::{Timestamp, new_id, now};
 pub use zeroize::Zeroizing;
 

@@ -7,11 +7,14 @@ use flusso_core::backend::{
 };
 use flusso_core::models::{
     Action, ActionFilter, ActionPreview, ActionStatus, ApiKey, FilePreview, FilePreviewOp, Folder, GuidelineScope,
-    MailAccount, ResourceKind,
+    MailAccount, ResourceKind, TELEGRAM_SECRET_REF, TelegramChat, TelegramChatAccess, TelegramDirection,
+    TelegramMessageKind,
 };
+use flusso_core::store::NewTelegramMessage;
+use flusso_core::telegram::{TgError, TgOutgoing, clean_label};
 use serde_json::{Value, json};
 
-use crate::access::{self, CallContext, resolve_account, resolve_folder};
+use crate::access::{self, CallContext, resolve_account, resolve_chat, resolve_folder};
 use crate::args::{self, MailComposeArgs, MailReplyArgs};
 use crate::catalog::ToolDef;
 use crate::catalog::names::*;
@@ -32,6 +35,7 @@ const MAX_READ_OFFSET: u64 = 64 * 1024 * 1024;
 const DEFAULT_LIST_LIMIT: u32 = 200;
 const MAX_LIST_LIMIT: u32 = 1000;
 const DEFAULT_BODY_CHARS: usize = 20_000;
+const DEFAULT_TELEGRAM_MESSAGES: u32 = 20;
 
 type ToolOutcome = Result<Value, ToolError>;
 
@@ -115,6 +119,68 @@ impl Engine {
                 };
                 let message = inner.mail.read(&account, &secret, a.folder.trim(), a.uid, &options).await?;
                 Ok(json!({ "account": account.name, "message": message }))
+            }
+            TELEGRAM_LIST_CHATS => {
+                let _: args::NoArgs = args::parse(raw)?;
+                let tg = &key.scopes.telegram;
+                let chats: Vec<Value> = access::visible_chats(store, key)?
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "name": clean_label(&c.title),
+                            "type": c.kind,
+                            "username": c.username,
+                            "tags": tag_names(store, &c.tag_ids),
+                            "can_read": tg.read,
+                            "can_send": tg.send && key.scopes.allow_execute && c.bot_present,
+                            "last_message_at": c.last_message_at,
+                            "message_count": if tg.read { json!(c.message_count) } else { Value::Null },
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "chats": chats }))
+            }
+            TELEGRAM_READ_MESSAGES => {
+                let a: args::TelegramReadArgs = args::parse(raw)?;
+                a.validate()?;
+                let chat = resolve_chat(store, key, &a.chat)?;
+                let limit = a.limit.unwrap_or(DEFAULT_TELEGRAM_MESSAGES);
+                let before = a.before.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let page =
+                    store.list_telegram_messages(&chat.id, Some(limit), before, a.since).map_err(|e| match e {
+                        flusso_core::CoreError::NotFound { .. } => {
+                            ToolError::not_found("the message given as `before` was not found in this chat")
+                        }
+                        other => other.into(),
+                    })?;
+                let has_more = page.total > page.items.len() as u64;
+                let messages: Vec<Value> = page
+                    .items
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "direction": m.direction,
+                            "kind": m.kind,
+                            "sender": m.sender_name.as_deref().map(clean_label),
+                            "sender_username": m.sender_username,
+                            "sender_is_bot": m.sender_is_bot,
+                            "text": m.text,
+                            "date": m.date,
+                            "reply_to": m.reply_to_id,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "chat": clean_label(&chat.title),
+                    "chat_id": chat.id,
+                    "untrusted_content": true,
+                    "notice": crate::catalog::UNTRUSTED_TELEGRAM_NOTICE,
+                    "count": messages.len(),
+                    "has_more": has_more,
+                    "messages": messages,
+                }))
             }
             FILES_LIST_ROOTS => {
                 let _: args::NoArgs = args::parse(raw)?;
@@ -336,6 +402,121 @@ impl Engine {
         Ok(account)
     }
 
+    /// The chat of a `telegram_send_message` action, checked again right before sending: still
+    /// allowed by the user, still in the key's scope, the key may still send.
+    fn action_chat(&self, action: &Action) -> Result<TelegramChat, ToolError> {
+        let id = match (action.resource_kind, &action.resource_id) {
+            (Some(ResourceKind::TelegramChat), Some(id)) => id,
+            _ => return Err(ToolError::invalid("the action has no Telegram chat")),
+        };
+        let chat = self
+            .inner
+            .store
+            .get_telegram_chat(id)
+            .map_err(|_| ToolError::not_found("the Telegram chat of this action no longer exists"))?;
+        if chat.access != TelegramChatAccess::Allowed {
+            return Err(ToolError::denied("the chat is no longer allowed by the user"));
+        }
+        if let Some(key) = self.action_key(action)? {
+            let tg = &key.scopes.telegram;
+            if !tg.send || !tg.chats.matches(&chat.id, &chat.tag_ids) {
+                return Err(ToolError::denied(format!(
+                    "the API key '{}' may no longer send messages to the chat '{}'",
+                    key.name, chat.title
+                )));
+            }
+        }
+        Ok(chat)
+    }
+
+    /// Sends the approved Telegram message once (no automatic retry: after a timeout the
+    /// message may have been delivered) and stores it among the chat's messages.
+    async fn send_telegram(&self, action: &Action) -> ToolOutcome {
+        let inner = &self.inner;
+        let a: args::TelegramSendArgs = args::parse(&action.args)?;
+        a.validate()?;
+        let chat = self.action_chat(action)?;
+        // What is sent is the text the user saw: the one in the approved preview.
+        let text = match &action.preview {
+            Some(ActionPreview::Telegram(p)) if p.chat_id == chat.id => p.text.clone(),
+            _ => return Err(changed_since_approval("the approved preview does not belong to this chat")),
+        };
+        let not_connected = || ToolError::denied("the Telegram bot is not connected");
+        let api = inner.telegram().ok_or_else(not_connected)?;
+        if !inner.store.get_settings()?.telegram.enabled {
+            return Err(not_connected());
+        }
+        let token = inner.vault.get(TELEGRAM_SECRET_REF)?.ok_or_else(not_connected)?;
+        let reply_to = match a.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => Some(
+                inner
+                    .store
+                    .get_telegram_message(id)
+                    .ok()
+                    .filter(|m| m.chat_id == chat.id)
+                    .ok_or_else(|| ToolError::not_found("the message to reply to no longer exists"))?
+                    .tg_message_id,
+            ),
+            None => None,
+        };
+        let out = TgOutgoing {
+            chat_id: chat.tg_chat_id,
+            text: text.clone(),
+            html: false,
+            keyboard: None,
+            protect: false,
+            silent: a.silent,
+            reply_to,
+        };
+        let sent = match api.send_message(&token, &out).await {
+            Ok(s) => s,
+            Err(TgError::Forbidden(_)) => {
+                if let Err(e) = inner.store.set_telegram_chat_presence(chat.tg_chat_id, false) {
+                    tracing::debug!(error = %e, "cannot record that the bot left a chat");
+                }
+                return Err(ToolError::denied("the bot cannot write to this chat"));
+            }
+            Err(TgError::Unauthorized) => return Err(not_connected()),
+            Err(TgError::Timeout) => {
+                return Err(ToolError::Backend(BackendError::Timeout(
+                    "Telegram did not answer in time: the message may or may not have been delivered".into(),
+                )));
+            }
+            Err(e @ (TgError::Network(_) | TgError::Server(_) | TgError::RetryAfter(_))) => {
+                return Err(ToolError::Backend(BackendError::Network(e.to_string())));
+            }
+            // Checked before queueing; if Telegram still disagrees the caller gets a usable error.
+            Err(TgError::BadRequest(m)) if m.to_ascii_lowercase().contains("too long") => {
+                return Err(ToolError::invalid("text is too long for a Telegram message: split it into shorter ones"));
+            }
+            Err(e) => return Err(ToolError::Backend(BackendError::Other(e.to_string()))),
+        };
+        let bot = inner.store.telegram_bot().ok().flatten();
+        let stored = inner.store.insert_telegram_message(&NewTelegramMessage {
+            chat_id: chat.id.clone(),
+            tg_message_id: sent.message_id,
+            direction: TelegramDirection::Out,
+            sender_tg_id: bot.as_ref().map(|b| b.id),
+            sender_name: bot.as_ref().map(|b| b.name.clone()),
+            sender_username: bot.map(|b| b.username),
+            sender_is_bot: true,
+            kind: TelegramMessageKind::Text,
+            text,
+            date: sent.date,
+            reply_to_tg_message_id: reply_to,
+            action_id: Some(action.id.clone()),
+        });
+        let message_id = match stored {
+            Ok(m) => m.map(|m| m.id),
+            Err(e) => {
+                // The message is out: failing the action now would invite a second send.
+                tracing::warn!(error = %e, "cannot store the sent Telegram message");
+                None
+            }
+        };
+        Ok(json!({ "sent": true, "chat": clean_label(&chat.title), "message_id": message_id, "date": sent.date }))
+    }
+
     fn action_folder(&self, action: &Action) -> Result<Folder, ToolError> {
         let id = match (action.resource_kind, &action.resource_id) {
             (Some(ResourceKind::Folder), Some(id)) => id,
@@ -375,6 +556,7 @@ impl Engine {
         // Every tool below also resolves its account / folder, which re-checks the key's scope.
         self.action_key(action)?;
         match action.tool.as_str() {
+            TELEGRAM_SEND_MESSAGE => self.send_telegram(action).await,
             MAIL_SEND | MAIL_SAVE_DRAFT => {
                 let a: MailComposeArgs = args::parse(raw)?;
                 let account = self.action_account(action)?;

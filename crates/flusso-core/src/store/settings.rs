@@ -23,6 +23,16 @@ pub mod keys {
     pub const NOTIFICATIONS_ENABLED: &str = "notifications.enabled";
     pub const UPDATES_AUTO_CHECK: &str = "updates.auto_check";
     pub const UPDATES_SKIPPED_VERSION: &str = "updates.skipped_version";
+    pub const TELEGRAM_ENABLED: &str = "telegram.enabled";
+    pub const TELEGRAM_DETAIL: &str = "telegram.detail";
+    pub const TELEGRAM_NOTIFY_UPDATES: &str = "telegram.notify_updates";
+    pub const TELEGRAM_RETENTION_DAYS: &str = "telegram.retention_days";
+    /// Next `getUpdates` offset (runtime state, never exported).
+    pub const INTERNAL_TELEGRAM_OFFSET: &str = "internal.telegram.offset";
+    /// Identity of the configured bot (`TelegramBot` JSON; runtime state, never exported).
+    pub const INTERNAL_TELEGRAM_BOT: &str = "internal.telegram.bot";
+    /// `true` after an import or a restore: the user must review approvers and chats.
+    pub const INTERNAL_TELEGRAM_REVIEW: &str = "internal.telegram.review";
     /// Prefix of keys reserved for internal bookkeeping (never exported).
     pub const INTERNAL_PREFIX: &str = "internal.";
 }
@@ -51,6 +61,10 @@ pub(crate) fn settings_to_pairs(s: &Settings, include_runtime: bool) -> Vec<(&'s
         (keys::NOTIFICATIONS_ENABLED, to_json(s.notifications.enabled)),
         (keys::UPDATES_AUTO_CHECK, to_json(s.updates.auto_check)),
         (keys::UPDATES_SKIPPED_VERSION, to_json(&s.updates.skipped_version)),
+        (keys::TELEGRAM_ENABLED, to_json(s.telegram.enabled)),
+        (keys::TELEGRAM_DETAIL, to_json(s.telegram.detail)),
+        (keys::TELEGRAM_NOTIFY_UPDATES, to_json(s.telegram.notify_updates)),
+        (keys::TELEGRAM_RETENTION_DAYS, to_json(s.telegram.retention_days)),
     ];
     if include_runtime {
         v.push((keys::SERVER_PAUSED, to_json(s.server.paused)));
@@ -76,6 +90,10 @@ fn apply_pair(s: &mut Settings, key: &str, value: Value) -> std::result::Result<
         keys::NOTIFICATIONS_ENABLED => s.notifications.enabled = fv(value)?,
         keys::UPDATES_AUTO_CHECK => s.updates.auto_check = fv(value)?,
         keys::UPDATES_SKIPPED_VERSION => s.updates.skipped_version = fv(value)?,
+        keys::TELEGRAM_ENABLED => s.telegram.enabled = fv(value)?,
+        keys::TELEGRAM_DETAIL => s.telegram.detail = fv(value)?,
+        keys::TELEGRAM_NOTIFY_UPDATES => s.telegram.notify_updates = fv(value)?,
+        keys::TELEGRAM_RETENTION_DAYS => s.telegram.retention_days = fv(value)?,
         _ => {}
     }
     Ok(())
@@ -139,6 +157,9 @@ pub(crate) fn validate(s: &Settings) -> Result<()> {
     {
         return bad("updates.skipped_version is not a valid version");
     }
+    if !(1..=365).contains(&s.telegram.retention_days) {
+        return bad("telegram.retention_days must be between 1 and 365");
+    }
     Ok(())
 }
 
@@ -189,6 +210,18 @@ impl Store {
             }
             if let Some(v) = patch.updates_auto_check {
                 s.updates.auto_check = v;
+            }
+            if let Some(v) = patch.telegram_enabled {
+                s.telegram.enabled = v;
+            }
+            if let Some(v) = patch.telegram_detail {
+                s.telegram.detail = v;
+            }
+            if let Some(v) = patch.telegram_notify_updates {
+                s.telegram.notify_updates = v;
+            }
+            if let Some(v) = patch.telegram_retention_days {
+                s.telegram.retention_days = v;
             }
             validate(&s)?;
             write_pairs(tx, &settings_to_pairs(&s, false))?;
@@ -249,8 +282,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AutoApproveDuration, Theme};
+    use crate::models::{AutoApproveDuration, TelegramDetail, TelegramSettings, Theme};
     use crate::store::test_util::store;
+
+    #[test]
+    fn telegram_preferences() {
+        let s = store();
+        assert_eq!(s.get_settings().unwrap().telegram, TelegramSettings::default());
+        let st = s
+            .update_settings(&SettingsPatch {
+                telegram_enabled: Some(false),
+                telegram_detail: Some(TelegramDetail::Preview),
+                telegram_notify_updates: Some(true),
+                telegram_retention_days: Some(7),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            st.telegram,
+            TelegramSettings {
+                enabled: false,
+                detail: TelegramDetail::Preview,
+                notify_updates: true,
+                retention_days: 7
+            }
+        );
+        assert_eq!(s.get_settings().unwrap(), st);
+        for bad in [0, 366] {
+            assert!(
+                s.update_settings(&SettingsPatch { telegram_retention_days: Some(bad), ..Default::default() }).is_err()
+            );
+        }
+        assert_eq!(s.get_settings().unwrap().telegram.retention_days, 7);
+    }
 
     #[test]
     fn update_and_validate() {

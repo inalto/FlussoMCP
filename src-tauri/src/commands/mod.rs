@@ -19,6 +19,7 @@ pub mod mail;
 pub mod queue;
 pub mod settings;
 pub mod tags;
+pub mod telegram;
 pub mod tools;
 pub mod updates;
 
@@ -120,6 +121,20 @@ app_commands![
     settings::app_info,
     settings::open_data_dir,
     settings::app_restart,
+    // Telegram
+    telegram::telegram_status,
+    telegram::telegram_connect,
+    telegram::telegram_disconnect,
+    telegram::telegram_test,
+    telegram::telegram_link_start,
+    telegram::telegram_link_cancel,
+    telegram::telegram_approvers_list,
+    telegram::telegram_approver_revoke,
+    telegram::telegram_chats_list,
+    telegram::telegram_chat_set_access,
+    telegram::telegram_chat_delete,
+    telegram::telegram_messages_list,
+    telegram::telegram_messages_clear,
     // Updates
     updates::update_status,
     updates::update_check,

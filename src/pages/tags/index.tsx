@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { BookOpen, Ellipsis, Folder, Lock, Mail, Pencil, Plus, SearchX, Tag as TagIcon, Trash2, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, Ellipsis, Folder, Lock, Mail, Pencil, Plus, SearchX, Send, Tag as TagIcon, Trash2, Wrench, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useT, useLocalT } from "@/i18n";
 import { errorMessage } from "@/lib/api";
@@ -30,10 +30,10 @@ import { TagDialog } from "./TagDialog";
 import { TAG_PALETTE, tagsMessages, type TagsKey } from "./messages";
 
 type SortKey = "name" | "usage";
-type UsageKind = "tools" | "mail_accounts" | "folders" | "guidelines";
+type UsageKind = "tools" | "mail_accounts" | "folders" | "telegram_chats" | "guidelines";
 
-const USAGE_ICONS: Record<UsageKind, LucideIcon> = { tools: Wrench, mail_accounts: Mail, folders: Folder, guidelines: BookOpen };
-const USAGE_KINDS: UsageKind[] = ["tools", "mail_accounts", "folders", "guidelines"];
+const USAGE_ICONS: Record<UsageKind, LucideIcon> = { tools: Wrench, mail_accounts: Mail, folders: Folder, telegram_chats: Send, guidelines: BookOpen };
+const USAGE_KINDS: UsageKind[] = ["tools", "mail_accounts", "folders", "telegram_chats", "guidelines"];
 
 const selectorUses = (s: Selector, id: string) => s.mode === "tags" && s.ids.includes(id);
 
@@ -212,9 +212,9 @@ function TagRow({ tag, plural, onEdit, onDelete }: { tag: TagWithUsage; plural: 
 
 function UsageCounts({ usage, plural }: { usage: TagUsage; plural: Plural }) {
   const lt = useLocalT(tagsMessages);
-  if (usage.total === 0) return <span className="w-36 shrink-0 text-right text-sm text-fg-faint">{lt("unused")}</span>;
+  if (usage.total === 0) return <span className="w-48 shrink-0 text-right text-sm text-fg-faint">{lt("unused")}</span>;
   return (
-    <div className="flex w-36 shrink-0 items-center justify-end gap-3" role="group">
+    <div className="flex w-48 shrink-0 items-center justify-end gap-3" role="group">
       {USAGE_KINDS.map((kind) => {
         const n = usage[kind];
         const Icon = USAGE_ICONS[kind];
@@ -245,7 +245,7 @@ function DeleteTagDialog({ tag, plural, onClose, onConfirm }: { tag: TagWithUsag
     if (!tag) return { onlyGuidelines: 0, keys: 0 };
     const onlyGuidelines = guidelines.filter((g) => g.scope === "tags" && g.tag_ids.length === 1 && g.tag_ids[0] === tag.id).length;
     const keyCount = keys.filter(
-      (k) => !k.revoked_at && (selectorUses(k.scopes.tools, tag.id) || selectorUses(k.scopes.mail_accounts, tag.id) || selectorUses(k.scopes.folders, tag.id)),
+      (k) => !k.revoked_at && (selectorUses(k.scopes.tools, tag.id) || selectorUses(k.scopes.mail_accounts, tag.id) || selectorUses(k.scopes.folders, tag.id) || selectorUses(k.scopes.telegram.chats, tag.id)),
     ).length;
     return { onlyGuidelines, keys: keyCount };
   }, [guidelines, keys, tag]);

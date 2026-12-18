@@ -109,6 +109,7 @@ impl Store {
                     "mail_account" => u.mail_accounts += n,
                     "folder" => u.folders += n,
                     "guideline" => u.guidelines += n,
+                    "telegram_chat" => u.telegram_chats += n,
                     _ => {}
                 }
                 u.total += n;

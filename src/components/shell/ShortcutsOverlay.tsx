@@ -10,6 +10,7 @@ const GROUPS: { title: MessageKey; items: [string[], MessageKey][] }[] = [
       [["mod+k"], "shortcuts.palette"],
       [["?"], "shortcuts.help"],
       [["mod+1", "mod+9"], "shortcuts.navigate"],
+      [["mod+0"], "shortcuts.telegram"],
       [["mod+shift+p"], "shortcuts.pause"],
       [["escape"], "shortcuts.escape"],
     ],

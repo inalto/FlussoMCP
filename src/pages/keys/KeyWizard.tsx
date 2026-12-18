@@ -4,11 +4,12 @@ import { ArrowLeft, ArrowRight, Check, KeyRound, ShieldAlert, ShieldCheck, Trian
 import { cn } from "@/lib/cn";
 import { useT, useLocalT } from "@/i18n";
 import { errorMessage } from "@/lib/api";
-import { useApiMutation, useFolders, useMailAccounts, useTools } from "@/lib/api/hooks";
-import type { ApiKeyScopes, CreatedApiKey, KeyApproval, Selector } from "@/lib/api/types";
+import { useApiMutation, useFolders, useMailAccounts, useTelegramChats, useTelegramStatus, useTools } from "@/lib/api/hooks";
+import type { ApiKeyScopes, CreatedApiKey, KeyApproval, Selector, TelegramScope } from "@/lib/api/types";
 import { formatDate } from "@/lib/format";
+import { isConfigured, telegramScopeIncomplete } from "@/lib/telegram";
 import { toolMeta } from "@/lib/tools";
-import { Button, Checkbox, Dialog, FormField, Input, Select, Textarea, toast } from "@/components/ui";
+import { Button, Checkbox, Dialog, FormField, Input, Select, Switch, Textarea, toast } from "@/components/ui";
 import { SelectorField, type SelectorItem } from "./SelectorField";
 import { DEFAULT_SCOPES, useScopeSummary } from "./scopes";
 import { messages } from "./messages";
@@ -70,6 +71,9 @@ export function KeyWizard({ open, onOpenChange, onCreated }: KeyWizardProps) {
   const { data: tools } = useTools();
   const { data: accounts } = useMailAccounts();
   const { data: folders } = useFolders();
+  const telegram = useTelegramStatus().data;
+  const telegramOn = isConfigured(telegram);
+  const { data: chats } = useTelegramChats({ enabled: open && telegramOn });
 
   const toolItems: SelectorItem[] = useMemo(
     () =>
@@ -85,6 +89,18 @@ export function KeyWizard({ open, onOpenChange, onCreated }: KeyWizardProps) {
   const mailItems: SelectorItem[] = useMemo(() => (accounts ?? []).map((a) => ({ id: a.id, label: a.name, hint: a.email })), [accounts]);
   const folderItems: SelectorItem[] = useMemo(() => (folders ?? []).map((f) => ({ id: f.id, label: f.name, hint: f.provider === "local" ? f.config.path : f.provider })), [folders]);
 
+  const chatItems: SelectorItem[] = useMemo(
+    () => (chats ?? []).filter((c) => c.access === "allowed").map((c) => ({ id: c.id, label: c.title, hint: t(`tg.kind.${c.kind}`) })),
+    [chats, t],
+  );
+  const setTelegram = (patch: Partial<TelegramScope>) =>
+    setScopes((s) => {
+      const telegram = { ...s.telegram, ...patch };
+      // Choosing chats for the first time turns on reading, the least risky permission.
+      if (patch.chats && s.telegram.chats.mode === "none" && patch.chats.mode !== "none" && !telegram.read && !telegram.send) telegram.read = true;
+      return { ...s, telegram };
+    });
+
   const expiresAt: Date | null = useMemo(() => {
     if (expiry === "never") return null;
     if (expiry === "custom") return endOfDay(customDate);
@@ -98,10 +114,11 @@ export function KeyWizard({ open, onOpenChange, onCreated }: KeyWizardProps) {
     tools: selectorInvalid(scopes.tools) ? lt("wiz.err.selector") : null,
     mail: selectorInvalid(scopes.mail_accounts) ? lt("wiz.err.selector") : null,
     folders: selectorInvalid(scopes.folders) ? lt("wiz.err.selector") : null,
+    telegram: selectorInvalid(scopes.telegram.chats) ? lt("wiz.err.selector") : telegramScopeIncomplete(scopes.telegram) ? lt("wiz.err.telegram") : null,
     date: expiry === "custom" && (!expiresAt || expiresAt.getTime() <= Date.now()) ? lt("wiz.err.date") : null,
     ack: scopes.allow_execute && scopes.approval === "auto_approve" && !ackAuto ? lt("wiz.err.ack") : null,
   };
-  const stepOk = [!errors.name, !errors.tools && !errors.mail && !errors.folders, !errors.date && !errors.ack] as const;
+  const stepOk = [!errors.name, !errors.tools && !errors.mail && !errors.folders && !errors.telegram, !errors.date && !errors.ack] as const;
 
   const create = useApiMutation("api_key_create", {
     onSuccess: (created) => {
@@ -119,7 +136,11 @@ export function KeyWizard({ open, onOpenChange, onCreated }: KeyWizardProps) {
       create.mutate({
         input: {
           name: name.trim(),
-          scopes: { ...scopes, approval: scopes.allow_execute ? scopes.approval : "inherit" },
+          scopes: {
+            ...scopes,
+            approval: scopes.allow_execute ? scopes.approval : "inherit",
+            telegram: scopes.telegram.chats.mode === "none" ? DEFAULT_SCOPES.telegram : scopes.telegram,
+          },
           note: note.trim() || null,
           expires_at: expiresAt ? expiresAt.toISOString() : null,
         },
@@ -236,6 +257,31 @@ export function KeyWizard({ open, onOpenChange, onCreated }: KeyWizardProps) {
               allowNone
               error={attempted[1] ? errors.folders : null}
             />
+            {telegramOn ? (
+              <div className="flex flex-col gap-2.5">
+                <SelectorField
+                  label={lt("wiz.telegram")}
+                  hint={lt("wiz.telegramHint")}
+                  value={scopes.telegram.chats}
+                  onChange={(chats) => setTelegram({ chats })}
+                  items={chatItems}
+                  allowNone
+                  error={attempted[1] ? errors.telegram : null}
+                />
+                {scopes.telegram.chats.mode !== "none" ? (
+                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-surface-2/50 p-3">
+                    {chatItems.length === 0 ? <p className="text-sm text-fg-subtle">{lt("wiz.telegramNoChats")}</p> : null}
+                    <Switch size="sm" checked={scopes.telegram.read} onCheckedChange={(read) => setTelegram({ read })} label={lt("wiz.telegramRead")} description={lt("wiz.telegramReadBody")} />
+                    <Switch size="sm" checked={scopes.telegram.send} onCheckedChange={(send) => setTelegram({ send })} label={lt("wiz.telegramSend")} description={lt("wiz.telegramSendBody")} />
+                    {scopes.telegram.send && !scopes.allow_execute ? (
+                      <p role="status" className="rounded-md bg-pending-soft px-2.5 py-1.5 text-sm text-pending-fg">
+                        {lt("wiz.telegramSendReadOnly")}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <RadioGroup.Root
               value={scopes.allow_execute ? "exec" : "read"}
               onValueChange={(v) => setScopes((s) => ({ ...s, allow_execute: v === "exec" }))}

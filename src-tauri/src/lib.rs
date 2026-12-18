@@ -16,6 +16,7 @@ pub mod error;
 mod events;
 mod logging;
 pub mod state;
+pub mod telegram;
 mod tray;
 pub mod updater;
 
@@ -80,7 +81,10 @@ async fn startup() -> Result<Core, StartupFailure> {
     if let Err(e) = engine.start().await {
         tracing::error!(error = %e, "MCP server not started");
     }
-    Ok(Core::new(paths, store, vault, engine))
+    let core = Core::new(paths, store, vault, engine);
+    // Polls the bot if a token is saved and the bot is switched on; otherwise does nothing.
+    core.telegram.start();
+    Ok(core)
 }
 
 /// Windows raises no window event when only the taskbar theme changes (custom colour mode):
@@ -270,10 +274,15 @@ pub(crate) fn quit(app: &AppHandle) {
     });
 }
 
+/// Stops the Telegram polling first (no button press may arrive while the engine goes down),
+/// then the MCP server.
 async fn stop_engine(app: &AppHandle) {
-    if let Some(core) = app.try_state::<AppState>().and_then(|s| s.try_core())
-        && tokio::time::timeout(STOP_TIMEOUT, core.engine.stop()).await.is_err()
-    {
+    let Some(core) = app.try_state::<AppState>().and_then(|s| s.try_core()) else { return };
+    // Held: a setting saved while the app goes down must not start the polling again.
+    if tokio::time::timeout(STOP_TIMEOUT, core.telegram.stop_and_hold()).await.is_err() {
+        tracing::warn!("Telegram polling did not stop in time");
+    }
+    if tokio::time::timeout(STOP_TIMEOUT, core.engine.stop()).await.is_err() {
         tracing::warn!("MCP server did not stop in time");
     }
 }

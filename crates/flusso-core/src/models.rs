@@ -18,6 +18,8 @@ pub const TAG_EMAIL_ID: &str = "00000000-0000-7000-8000-000000000001";
 pub const TAG_FILE_ID: &str = "00000000-0000-7000-8000-000000000002";
 /// Builtin tag `sistema`.
 pub const TAG_SYSTEM_ID: &str = "00000000-0000-7000-8000-000000000003";
+/// Builtin tag `telegram`.
+pub const TAG_TELEGRAM_ID: &str = "00000000-0000-7000-8000-000000000004";
 /// Default category "Documenti".
 pub const CATEGORY_DOCUMENTS_ID: &str = "00000000-0000-7000-8000-000000000101";
 /// Default category "Progetti".
@@ -34,6 +36,9 @@ pub fn mail_secret_ref(account_id: &str) -> String {
 pub fn folder_secret_ref(folder_id: &str) -> String {
     format!("folder:{folder_id}")
 }
+
+/// Vault reference of the Telegram bot token (there is one bot per installation).
+pub const TELEGRAM_SECRET_REF: &str = "telegram:bot";
 
 /// Generic paginated result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,8 +62,13 @@ pub enum TagTargetKind {
     MailAccount,
     Folder,
     Guideline,
+    /// `target_id` is the internal chat id (`telegram_chats.id`).
+    TelegramChat,
 }
-str_enum!(TagTargetKind { Tool => "tool", MailAccount => "mail_account", Folder => "folder", Guideline => "guideline" });
+str_enum!(TagTargetKind {
+    Tool => "tool", MailAccount => "mail_account", Folder => "folder", Guideline => "guideline",
+    TelegramChat => "telegram_chat",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
@@ -84,6 +94,8 @@ pub struct TagUsage {
     pub mail_accounts: u32,
     pub folders: u32,
     pub guidelines: u32,
+    #[serde(default)]
+    pub telegram_chats: u32,
     pub total: u32,
 }
 
@@ -449,6 +461,32 @@ pub enum KeyApproval {
 }
 str_enum!(KeyApproval { Inherit => "inherit", AlwaysAsk => "always_ask", AutoApprove => "auto_approve" });
 
+/// Telegram permissions of a key. Reading and sending are granted separately: a key that may
+/// only propose messages must not be able to read the conversations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramScope {
+    /// Which allowed chats the key may use (`Selector::None` = no Telegram tool at all).
+    pub chats: Selector,
+    /// `telegram_read_messages`.
+    pub read: bool,
+    /// `telegram_send_message` (also needs `allow_execute`).
+    pub send: bool,
+}
+
+impl Default for TelegramScope {
+    /// No Telegram access: what every key stored before the Telegram integration gets.
+    fn default() -> Self {
+        Self { chats: Selector::None, read: false, send: false }
+    }
+}
+
+impl TelegramScope {
+    /// Whether the key may use the allowed chat `id` at all.
+    pub fn sees_chat(&self, id: &str, tag_ids: &[String]) -> bool {
+        (self.read || self.send) && self.chats.matches(id, tag_ids)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScopes {
     pub tools: Selector,
@@ -458,6 +496,9 @@ pub struct ApiKeyScopes {
     /// `false` = read only key.
     pub allow_execute: bool,
     pub approval: KeyApproval,
+    /// Missing in keys created before the Telegram integration: no Telegram permission then.
+    #[serde(default)]
+    pub telegram: TelegramScope,
 }
 
 impl Default for ApiKeyScopes {
@@ -469,6 +510,7 @@ impl Default for ApiKeyScopes {
             folders: Selector::All,
             allow_execute: false,
             approval: KeyApproval::Inherit,
+            telegram: TelegramScope::default(),
         }
     }
 }
@@ -592,8 +634,10 @@ pub struct ToolInfo {
 pub enum ResourceKind {
     MailAccount,
     Folder,
+    /// A Telegram chat (`telegram_chats.id`).
+    TelegramChat,
 }
-str_enum!(ResourceKind { MailAccount => "mail_account", Folder => "folder" });
+str_enum!(ResourceKind { MailAccount => "mail_account", Folder => "folder", TelegramChat => "telegram_chat" });
 
 /// "Always approve actions like this one". `None` fields are wildcards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -670,7 +714,8 @@ impl ActionStatus {
     }
 }
 
-/// Who decided. JSON / DB string: `user`, `auto`, `rule:<id>`, `key`, `system`.
+/// Who decided. JSON / DB string: `user`, `auto`, `rule:<id>`, `key`, `system`,
+/// `telegram:<approver id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DecidedBy {
     User,
@@ -681,6 +726,8 @@ pub enum DecidedBy {
     Key,
     /// Expiry, restart recovery, cancellation by the AI.
     System,
+    /// An approver, from the Telegram bot (the approver id; the name is in `decided_by_name`).
+    Telegram(String),
 }
 
 impl DecidedBy {
@@ -691,6 +738,7 @@ impl DecidedBy {
             Self::Rule(id) => format!("rule:{id}"),
             Self::Key => "key".into(),
             Self::System => "system".into(),
+            Self::Telegram(id) => format!("telegram:{id}"),
         }
     }
 
@@ -700,7 +748,10 @@ impl DecidedBy {
             "auto" => Self::Auto,
             "key" => Self::Key,
             "system" => Self::System,
-            _ => Self::Rule(s.strip_prefix("rule:")?.to_owned()),
+            _ => match s.strip_prefix("telegram:") {
+                Some(id) => Self::Telegram(id.to_owned()),
+                None => Self::Rule(s.strip_prefix("rule:")?.to_owned()),
+            },
         })
     }
 }
@@ -721,6 +772,36 @@ impl<'de> Deserialize<'de> for DecidedBy {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Self::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("invalid decided_by '{s}'")))
+    }
+}
+
+/// Who takes a decision on a queued action, with the name to remember in the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decider {
+    pub by: DecidedBy,
+    /// Snapshot of the approver's name (`None` for the user at the app and for automatic decisions).
+    pub name: Option<String>,
+}
+
+impl Decider {
+    /// The user, in the app.
+    pub fn user() -> Self {
+        Self { by: DecidedBy::User, name: None }
+    }
+
+    /// An approver, from Telegram.
+    pub fn telegram(approver: &TelegramApprover) -> Self {
+        Self { by: DecidedBy::Telegram(approver.id.clone()), name: Some(approver.name.clone()) }
+    }
+
+    /// Any other decider without a name (auto decisions, system).
+    pub fn anonymous(by: DecidedBy) -> Self {
+        Self { by, name: None }
+    }
+
+    /// Origin of the activity rows this decision writes.
+    pub fn origin(&self) -> Option<ActivityOrigin> {
+        matches!(self.by, DecidedBy::Telegram(_)).then_some(ActivityOrigin::Telegram)
     }
 }
 
@@ -834,6 +915,35 @@ pub struct OperationPreview {
     pub destructive_permanent: bool,
 }
 
+/// The message a `telegram_send_message` replies to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramReplyRef {
+    pub sender: Option<String>,
+    pub excerpt: String,
+}
+
+/// An outgoing Telegram message: `text` is exactly what is sent (plain text, no formatting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramPreview {
+    pub chat_id: String,
+    /// The name the user gave the permission to (see `TelegramChat::title`).
+    pub chat_title: String,
+    pub chat_kind: TelegramChatKind,
+    /// `@username` of the chat when the action was queued: unlike the title, the other side
+    /// cannot pick one that is already taken.
+    #[serde(default)]
+    pub chat_username: Option<String>,
+    /// Telegram id of the chat: the one identifier that never changes (0 in previews stored
+    /// before it existed).
+    #[serde(default)]
+    pub chat_tg_id: i64,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<TelegramReplyRef>,
+    #[serde(default)]
+    pub silent: bool,
+}
+
 /// What the user sees in the queue detail. JSON: `{"type":"email", ...fields}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -841,6 +951,14 @@ pub enum ActionPreview {
     Email(EmailPreview),
     File(FilePreview),
     Operation(OperationPreview),
+    Telegram(TelegramPreview),
+}
+
+impl ActionPreview {
+    /// The action cannot be undone: every surface asks for an explicit second confirmation.
+    pub fn is_destructive_permanent(&self) -> bool {
+        matches!(self, Self::Operation(op) if op.destructive_permanent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -861,6 +979,9 @@ pub struct Action {
     pub status: ActionStatus,
     pub decided_at: Option<Timestamp>,
     pub decided_by: Option<DecidedBy>,
+    /// Name of the approver when the decision came from Telegram (snapshot).
+    #[serde(default)]
+    pub decided_by_name: Option<String>,
     pub decision_note: Option<String>,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -967,6 +1088,14 @@ pub enum ActivityKind {
 }
 str_enum!(ActivityKind { Read => "read", Execute => "execute", Auth => "auth", System => "system" });
 
+/// Where an activity row comes from when it is not the app or the MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityOrigin {
+    Telegram,
+}
+str_enum!(ActivityOrigin { Telegram => "telegram" });
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityEntry {
     pub id: String,
@@ -980,6 +1109,12 @@ pub struct ActivityEntry {
     pub error: Option<String>,
     pub duration_ms: Option<u64>,
     pub action_id: Option<String>,
+    /// `telegram` when the row was caused from the bot (`null` otherwise).
+    #[serde(default)]
+    pub origin: Option<ActivityOrigin>,
+    /// Name of the approver who caused it.
+    #[serde(default)]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -993,6 +1128,27 @@ pub struct NewActivity {
     pub error: Option<String>,
     pub duration_ms: Option<u64>,
     pub action_id: Option<String>,
+    pub origin: Option<ActivityOrigin>,
+    pub actor: Option<String>,
+}
+
+impl NewActivity {
+    /// A successful `system` row without key, tool or action.
+    pub fn system(summary: impl Into<String>) -> Self {
+        Self {
+            api_key_id: None,
+            api_key_name: None,
+            kind: ActivityKind::System,
+            tool: None,
+            summary: summary.into(),
+            ok: true,
+            error: None,
+            duration_ms: None,
+            action_id: None,
+            origin: None,
+            actor: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1008,6 +1164,9 @@ pub struct ActivityFilter {
     /// Only the entries of this queue action.
     #[serde(default)]
     pub action_id: Option<String>,
+    /// Only the entries caused from this origin.
+    #[serde(default)]
+    pub origin: Option<ActivityOrigin>,
     #[serde(default)]
     pub search: Option<String>,
     #[serde(default)]
@@ -1211,6 +1370,38 @@ impl Default for UpdateSettings {
     }
 }
 
+/// How much of an action the approval messages sent to Telegram show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramDetail {
+    /// Only "an action is waiting": no Approve button (nothing is approved unseen).
+    Minimal,
+    /// Tool, key, the queue summary and tags.
+    #[default]
+    Summary,
+    /// The summary plus an excerpt of the preview.
+    Preview,
+}
+str_enum!(TelegramDetail { Minimal => "minimal", Summary => "summary", Preview => "preview" });
+
+/// Preferences of the Telegram integration (the token lives only in the vault).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSettings {
+    /// Master switch of the bot (no effect without a token).
+    pub enabled: bool,
+    pub detail: TelegramDetail,
+    /// Tell the approvers when a new version of the app is available.
+    pub notify_updates: bool,
+    /// Messages of allowed chats are kept this many days (1..=365).
+    pub retention_days: u32,
+}
+
+impl Default for TelegramSettings {
+    fn default() -> Self {
+        Self { enabled: true, detail: TelegramDetail::Summary, notify_updates: false, retention_days: 30 }
+    }
+}
+
 /// All settings, grouped like the `settings` keys (`server.port` -> `server.port`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -1223,6 +1414,9 @@ pub struct Settings {
     /// Missing in files exported by older versions: defaults then.
     #[serde(default)]
     pub updates: UpdateSettings,
+    /// Missing in files exported by older versions: defaults then.
+    #[serde(default)]
+    pub telegram: TelegramSettings,
 }
 
 impl Default for Settings {
@@ -1235,6 +1429,7 @@ impl Default for Settings {
             app: AppSettings { close_to_tray: true },
             notifications: NotificationSettings { enabled: true },
             updates: UpdateSettings::default(),
+            telegram: TelegramSettings::default(),
         }
     }
 }
@@ -1265,6 +1460,212 @@ pub struct SettingsPatch {
     pub notifications_enabled: Option<bool>,
     #[serde(default)]
     pub updates_auto_check: Option<bool>,
+    #[serde(default)]
+    pub telegram_enabled: Option<bool>,
+    #[serde(default)]
+    pub telegram_detail: Option<TelegramDetail>,
+    #[serde(default)]
+    pub telegram_notify_updates: Option<bool>,
+    #[serde(default)]
+    pub telegram_retention_days: Option<u32>,
+}
+
+impl SettingsPatch {
+    /// Whether the patch changes a `telegram.*` preference.
+    pub fn touches_telegram(&self) -> bool {
+        self.telegram_enabled.is_some()
+            || self.telegram_detail.is_some()
+            || self.telegram_notify_updates.is_some()
+            || self.telegram_retention_days.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Telegram (DESIGN.md section 11)
+// ---------------------------------------------------------------------------------------------
+
+/// State of the connection to the bot. JSON is tagged by `state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TelegramConnection {
+    /// No token in the vault.
+    NotConfigured,
+    /// Token present, `telegram.enabled = false`.
+    Disabled,
+    Connecting,
+    Online {
+        since: Timestamp,
+    },
+    /// Network problem: retried with backoff.
+    Offline {
+        error: String,
+        retry_at: Option<Timestamp>,
+    },
+    /// Telegram refuses the token (revoked or wrong): polling is stopped.
+    Unauthorized,
+    Conflict {
+        reason: TelegramConflictReason,
+    },
+    /// Stopped on purpose (quit, update install).
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramConflictReason {
+    /// Another program is polling the same bot.
+    OtherConsumer,
+    /// The bot has a webhook: it belongs to another service.
+    Webhook,
+}
+
+/// Identity of the bot as returned by `getMe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramBot {
+    pub id: i64,
+    pub username: String,
+    pub name: String,
+    /// `false` = privacy mode on: in groups the bot only sees commands and replies to it.
+    #[serde(default)]
+    pub can_read_group_messages: Option<bool>,
+}
+
+/// A one-time code to link an approver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramLink {
+    pub code: String,
+    /// `https://t.me/<bot>?start=<code>`.
+    pub url: String,
+    pub expires_at: Timestamp,
+    /// Wrong codes the bot received while this one was waiting (the bot never answers them:
+    /// this is how the page tells the user that a typed code did not match).
+    #[serde(default)]
+    pub wrong_attempts: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramLinkFailure {
+    Expired,
+    TooManyAttempts,
+    /// Cancelled because another program used the bot token (or Telegram refused it) while the
+    /// code was waiting: whoever that was may have read the code.
+    Interrupted,
+}
+
+/// Everything the Telegram page header needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramStatus {
+    pub connection: TelegramConnection,
+    pub bot: Option<TelegramBot>,
+    pub approvers: u32,
+    pub chats_allowed: u32,
+    pub chats_pending: u32,
+    /// The link code being waited for, if any.
+    pub link: Option<TelegramLink>,
+    /// Why the last link code ended without linking anybody.
+    pub link_failure: Option<TelegramLinkFailure>,
+    /// After an import or a backup restore: the user must review approvers and chats.
+    pub needs_review: bool,
+}
+
+/// A Telegram user allowed to approve from the bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramApprover {
+    pub id: String,
+    pub tg_user_id: i64,
+    /// Private chat with the bot (equal to the user id). Not part of the UI contract.
+    #[serde(default, skip_serializing)]
+    pub tg_chat_id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub linked_at: Timestamp,
+    pub last_seen_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramChatKind {
+    Private,
+    Group,
+    Supergroup,
+    Channel,
+}
+str_enum!(TelegramChatKind { Private => "private", Group => "group", Supergroup => "supergroup", Channel => "channel" });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramChatAccess {
+    /// Known, not yet decided by the user: invisible to the AI.
+    Pending,
+    /// The AI tools may use it (within the key scopes).
+    Allowed,
+    /// Ignored and never proposed again.
+    Blocked,
+}
+str_enum!(TelegramChatAccess { Pending => "pending", Allowed => "allowed", Blocked => "blocked" });
+
+/// A chat the bot knows about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramChat {
+    pub id: String,
+    pub tg_chat_id: i64,
+    pub kind: TelegramChatKind,
+    /// The name used everywhere (queue, approval cards, AI tools). It follows Telegram while
+    /// the chat is pending or blocked and is frozen when the user allows the chat: whoever is
+    /// on the other side cannot change it afterwards.
+    pub title: String,
+    /// The name on Telegram now, when it differs from `title` (renamed since it was allowed).
+    #[serde(default)]
+    pub live_title: Option<String>,
+    pub username: Option<String>,
+    pub access: TelegramChatAccess,
+    /// The private chat of an approver (control messages are never stored).
+    pub is_approver: bool,
+    /// `false` once the bot was removed from the group or blocked by the user.
+    pub bot_present: bool,
+    pub first_seen_at: Timestamp,
+    pub last_message_at: Option<Timestamp>,
+    pub message_count: u64,
+    pub tag_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramDirection {
+    In,
+    Out,
+}
+str_enum!(TelegramDirection { In => "in", Out => "out" });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramMessageKind {
+    Text,
+    /// Photo, file and the like: only the caption is kept, the media is never downloaded.
+    Media,
+}
+str_enum!(TelegramMessageKind { Text => "text", Media => "media" });
+
+/// A stored message of an allowed chat (what the AI can read).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramMessage {
+    pub id: String,
+    pub chat_id: String,
+    /// Telegram's message id inside the chat. Not part of the UI contract.
+    #[serde(default, skip_serializing)]
+    pub tg_message_id: i64,
+    pub direction: TelegramDirection,
+    pub kind: TelegramMessageKind,
+    pub sender_name: Option<String>,
+    pub sender_username: Option<String>,
+    pub sender_is_bot: bool,
+    pub text: String,
+    pub date: Timestamp,
+    /// Internal id of the message this one replies to, when it is stored too.
+    pub reply_to_id: Option<String>,
+    /// The queue action that sent it (outgoing messages).
+    pub action_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1369,7 +1770,61 @@ mod tests {
         assert_eq!(
             v,
             json!({"tools":{"mode":"all"},"mail_accounts":{"mode":"all"},"folders":{"mode":"all"},
-                   "allow_execute":false,"approval":"inherit"})
+                   "allow_execute":false,"approval":"inherit",
+                   "telegram":{"chats":{"mode":"none"},"read":false,"send":false}})
+        );
+        // Keys stored before the Telegram integration have no `telegram` field: no permission.
+        let old: ApiKeyScopes = serde_json::from_value(json!({"tools":{"mode":"all"},"mail_accounts":{"mode":"all"},
+            "folders":{"mode":"all"},"allow_execute":true,"approval":"inherit"}))
+        .unwrap();
+        assert_eq!(old.telegram, TelegramScope::default());
+        assert!(!old.telegram.sees_chat("c1", &[]));
+        let all = TelegramScope { chats: Selector::All, read: false, send: false };
+        assert!(!all.sees_chat("c1", &[]), "a selector alone grants nothing");
+    }
+
+    #[test]
+    fn telegram_json_shapes() {
+        assert_eq!(serde_json::to_value(DecidedBy::Telegram("a1".into())).unwrap(), json!("telegram:a1"));
+        let d: DecidedBy = serde_json::from_value(json!("telegram:a1")).unwrap();
+        assert_eq!(d, DecidedBy::Telegram("a1".into()));
+        assert_eq!(serde_json::to_value(TelegramConnection::NotConfigured).unwrap(), json!({"state":"not_configured"}));
+        assert_eq!(
+            serde_json::to_value(TelegramConnection::Conflict { reason: TelegramConflictReason::OtherConsumer })
+                .unwrap(),
+            json!({"state":"conflict","reason":"other_consumer"})
+        );
+        let a = TelegramApprover {
+            id: "a1".into(),
+            tg_user_id: 7,
+            tg_chat_id: 7,
+            name: "Mario".into(),
+            username: None,
+            linked_at: crate::util::now(),
+            last_seen_at: None,
+        };
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("tg_chat_id").is_none(), "the chat id is not part of the UI contract");
+        assert_eq!(Decider::telegram(&a).origin(), Some(ActivityOrigin::Telegram));
+        assert_eq!(Decider::user().origin(), None);
+        let p = ActionPreview::Telegram(TelegramPreview {
+            chat_id: "c".into(),
+            chat_title: "Famiglia".into(),
+            chat_kind: TelegramChatKind::Group,
+            chat_username: None,
+            chat_tg_id: -5,
+            text: "ciao".into(),
+            reply_to: None,
+            silent: false,
+        });
+        assert_eq!(serde_json::to_value(&p).unwrap()["type"], "telegram");
+        // settings exported before the integration
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("telegram");
+        let old: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(old.telegram, TelegramSettings::default());
+        assert!(
+            SettingsPatch { telegram_detail: Some(TelegramDetail::Minimal), ..Default::default() }.touches_telegram()
         );
     }
 

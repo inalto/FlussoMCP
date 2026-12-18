@@ -3,7 +3,7 @@
  */
 import { useSyncExternalStore } from "react";
 
-export const PAGES = ["queue", "activity", "mail", "folders", "tools", "guidelines", "tags", "keys", "settings"] as const;
+export const PAGES = ["queue", "activity", "mail", "folders", "telegram", "tools", "guidelines", "tags", "keys", "settings"] as const;
 export type PageId = (typeof PAGES)[number];
 
 export interface Route {

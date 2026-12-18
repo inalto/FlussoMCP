@@ -17,6 +17,7 @@ you do not own.
 | `crates/flusso-files/**` | files agent | implements `StorageBackend` + Google OAuth |
 | `crates/flusso-engine/**` | engine agent | catalog, approval engine, guidelines, MCP HTTP server |
 | `crates/flusso-bridge/**` | bridge agent | stdio <-> HTTP binary, **no** workspace deps |
+| `crates/flusso-telegram/**` | telegram agent | Bot API client (`HttpTelegram`) and `TelegramService`; depends on core + engine |
 | `src-tauri/**` | desktop-shell agent | Tauri app, commands, tray, notifications, wiring |
 | `src/**` except `src/lib/api/{types,commands}.ts`, `package.json`, Vite/Tailwind config, `index.html` | UI agents | the API client + in-memory mock live in `src/lib/api/` (other files) |
 | `assets/**` | nobody | brand kit, never modify (copy what you need) |
@@ -211,6 +212,38 @@ The engine must not depend on `flusso-mail`/`flusso-files` (only on core).
 Binary `flusso-bridge`, no workspace deps. CLI `--url` / `--key` or env `FLUSSO_URL` /
 `FLUSSO_API_KEY` (default url `http://127.0.0.1:7411/mcp`). DESIGN section 6.
 
+### 3.5 `flusso-telegram` (DESIGN section 11)
+Core side (`flusso_core::telegram`): `#[async_trait] trait TelegramApi` (`get_me`, `get_webhook_info`,
+`get_updates(token, offset, timeout_secs)`, `send_message`, `edit_message`, `answer_callback`,
+`set_commands`), wire types `TgUpdate`/`TgUpdateKind`/`TgMessage`/`TgCallback`/`TgOutgoing`/`TgEdit`/`TgSent`,
+`TgError { Unauthorized, Conflict, RetryAfter(secs), Forbidden, BadRequest, Server(status), Network, Timeout, Protocol }`,
+`TELEGRAM_SECRET_REF = "telegram:bot"` (the only place the token lives). Every method takes the token as
+an argument: implementations keep no copy. Tests use the `FakeTelegram` of
+`crates/flusso-engine/tests/common/telegram.rs`; nothing in the test suite reaches `api.telegram.org`.
+
+Store (`store/telegram.rs`, migrations `0002_telegram.sql` and `0003_telegram_labels.sql`):
+approvers (max 5), known chats (`pending | allowed | blocked`; `title` is frozen while a chat is
+allowed, `current_title` is the live name, exposed as `TelegramChat.live_title` when different),
+stored messages of allowed chats, approval notices with their callback nonces (`dirty_since` = first
+failed edit; `telegram_notice_edit_failed`, `forget_telegram_notice`), runtime keys (bot identity,
+update offset, `needs_review`).
+
+Engine: `engine.set_telegram(Arc<dyn TelegramApi>)` gives the executor of `telegram_send_message`
+its client; `approve_as` / `reject_as` / `set_paused_as(&Decider, ..)` are what the bot calls
+(`Decider::telegram(&approver)` -> `decided_by = "telegram:<id>"`, `decided_by_name`);
+`log_activity`. Tools `telegram_list_chats`, `telegram_read_messages` (read) and
+`telegram_send_message` (execute, always queued with a `TelegramPreview`), visible only to keys whose
+`scopes.telegram` allows them. What comes from a chat is third-party text: read results carry
+`untrusted_content: true` and a notice.
+
+`flusso_telegram`: `HttpTelegram::new()` (reqwest, no redirects, token only in the URL path, errors
+built with `without_url()` and scrubbed), `TelegramService::new(engine, vault, api, ServiceConfig)`
+with `start()`, `stop().await`, `stop_and_hold().await` / `release().await` (stopped on purpose:
+nothing restarts it until released), `refresh().await`, `status()`, `connect(token)`, `disconnect()`,
+`test()`, `link_start()`, `link_cancel()`, `revoke_approver(id)`, `set_chat_access(id, access)`,
+`delete_chat(id)`, `clear_messages(chat_id)`, `notify_update(version)`; `ServiceError::code()` is
+the `ApiError.code` (`auth_failed`, `network`, `conflict`, `invalid_input`, or the core error's).
+
 ## 4. Desktop shell (`src-tauri`) wiring
 
 Startup sequence:
@@ -224,6 +257,13 @@ Startup sequence:
 7. `bus = EventBus::default()`; `engine = Engine::new(store, vault, Arc::new(ImapSmtpBackend::new()), Arc::new(FilesBackend::new()), bus.clone())`; `engine.start().await`.
 8. Forward `bus.subscribe()` to the webview: `app.emit(ev.name(), ev.payload())`; update tray
    (amber dot when `pending > 0`) and notifications on `QueueChanged` increases.
+
+Telegram: `Core.telegram = telegram::build(&engine, &vault)` (also calls `engine.set_telegram`);
+`core.telegram.start()` after `engine.start()`; `refresh()` when `SettingsChanged` carries different
+Telegram preferences, and after `config_import_apply`; on quit and in `updater::install()` the
+service is stopped with `stop_and_hold()` (no approval arrives while the app is being replaced, and
+no settings change restarts it) and `release()`d if the install fails; `notify_update(version)` when
+a release is announced.
 
 Commands: every entry of `src/lib/api/commands.ts` (table below), declared as
 `#[tauri::command(rename_all = "snake_case")]`, returning `Result<T, ErrorPayload>`.
@@ -318,11 +358,36 @@ Credentials: `mail_account_create/update` with `password` -> `vault.put(mail_sec
 | `update_install` | `{}` | `UpdateStatus` (starts download + signature check + install + relaunch; `conflict` while actions are executing; from then on approvals are held until the restart or a failure, and the UI follows `update-status` only, not this reply) |
 | `update_skip_version` | `{}` | `UpdateStatus` (stores `updates.skipped_version`, state `idle`) |
 | `update_dismiss` | `{}` | `UpdateStatus` ("later": no more reminders for this version in this run) |
+| `telegram_status` | `{}` | `TelegramStatus` |
+| `telegram_connect` | `{ token }` | `TelegramStatus` (getMe + no webhook, then vault; `auth_failed`, `network`, `conflict` for a webhook or a different bot, `invalid_input`; the token never comes back) |
+| `telegram_disconnect` | `{}` | `TelegramStatus` (forgets token, approvers, chats, messages) |
+| `telegram_test` | `{}` | `ConnectionTestResult` (`ok = false`, `error_code = "not_delivered"` when the bot answers but a test message did not reach an approver) |
+| `telegram_link_start` | `{}` | `TelegramLink` (`conflict` unless online, fewer than 5 approvers and no other program used the bot in the last 10 minutes) |
+| `telegram_link_cancel` | `{}` | `null` |
+| `telegram_approvers_list` | `{}` | `TelegramApprover[]` |
+| `telegram_approver_revoke` | `{ id }` | `null` |
+| `telegram_chats_list` | `{}` | `TelegramChat[]` |
+| `telegram_chat_set_access` | `{ id, access }` | `TelegramChat` (`blocked` deletes the stored messages; `allowed` freezes `title` at the name the chat has now) |
+| `telegram_chat_delete` | `{ id }` | `null` |
+| `telegram_messages_list` | `{ chat_id, limit?, before? }` | `Page<TelegramMessage>` (latest first page, oldest first inside it; `before` = id of the oldest message already shown, for the earlier page) |
+| `telegram_messages_clear` | `{ chat_id }` | `null` |
 
 Events (`AppEvents` in `commands.ts`): `queue-changed` -> `ActionCounts`,
 `activity-added` -> `ActivityEntry`, `server-status` -> `ServerStatus`,
 `settings-changed` -> `Settings`, `update-status` -> `UpdateStatus`, `update-open` -> `null`
-(show the update dialog: tray entry).
+(show the update dialog: tray entry), `telegram-status` -> `TelegramStatus` (connection,
+approvers, chats or link code changed), `telegram-linked` -> `TelegramApprover`.
+
+Telegram types added to `types.ts` (samples in the contract dump): `TelegramStatus`,
+`TelegramConnection` (tagged by `state`), `TelegramBot`, `TelegramLink`, `TelegramApprover`,
+`TelegramChat`, `TelegramMessage`, `TelegramPreview`, `TelegramScope`, `TelegramDetail`
+(`TelegramLink.wrong_attempts`, `TelegramStatus.link_failure = "interrupted"`,
+`TelegramChat.live_title`, `TelegramPreview.chat_username` / `chat_tg_id`). Extended:
+`ApiKeyScopes.telegram` (`#[serde(default)]`: older keys and exports get no Telegram permission),
+`DecidedBy` (`telegram:<approver id>`) with `Action.decided_by_name`, `ActivityEntry.origin` /
+`actor` and `ActivityFilter.origin`, `ResourceKind` / `TagTargetKind` `telegram_chat`,
+`TagUsage.telegram_chats`, `ImportCounts.telegram_chats`, `Settings.telegram`
+(`enabled`, `detail`, `notify_updates`, `retention_days`) and the four `SettingsPatch.telegram_*`.
 
 `UpdateStatus` is defined by the shell (`src-tauri/src/updater.rs`, DESIGN 9.1), JSON tagged by
 `state`; `src-tauri/tests/update_contract.rs` writes its samples to `<dump>.desktop.json`, which
@@ -337,3 +402,25 @@ and `SettingsPatch.updates_auto_check`; `Store::set_skipped_update_version`.
   with realistic data implementing **every** command (check with `satisfies` against `Commands`).
 - Errors are `ApiError { code, message }`; show `message`, branch on `code`
   (`wrong_passphrase`, `conflict`, `auth_failed`, `read_only`...).
+
+### 6.1 Telegram (DESIGN 11.12, 11.13)
+- Page `src/pages/telegram/` (route `#/telegram`, `mod+0`): tabs by `?tab=chats|bot` (default approvals);
+  deep links `?setup=1` (wizard, only when no bot is saved) and `?link=1` (link an approver). Pure
+  status logic lives in `src/lib/telegram.ts` (`bannerOf`, `needsAttention`, `canLink`, `tokenProblem`,
+  `telegramScopeKind`...), covered by `src/lib/telegram.test.ts`.
+- Hooks (`@/lib/api/hooks`): `useTelegramStatus`, `useTelegramApprovers`, `useTelegramChats`,
+  `useTelegramMessages(chatId)`; writes through `useApiMutation("telegram_*")`, which invalidates the
+  Telegram caches (and tags / keys where they are affected). The events `telegram-status`
+  and `telegram-linked` refresh the same caches.
+- The token is typed only in the wizard, sent once with `telegram_connect` and cleared from the
+  component state as soon as the call ends; no command gives it back.
+- Mock scenarios, chosen with the URL query `?telegram=` (combine with `?update=none` to keep the
+  update dialog away): `ready` (default: bot online, 1 approver, 3 allowed chats, 2 new, 1 blocked),
+  `empty` (no bot), `fresh` (bot saved, no approver), `unauthorized`, `conflict` (other consumer),
+  `webhook`, `offline` (retry countdown), `disabled`, `review` (after an import), `link-wait`
+  (nobody presses Start), `link-expired`, `link-attempts` (wrong codes arrive, then the code is
+  cancelled), `link-interrupted` (another program uses the bot while the code waits), `test-blocked`
+  (the test message is not delivered). In the mock token field a bot id made of
+  one repeated digit picks the error: `000000:` refused, `111111:` network, `222222:` webhook,
+  `999999:` a different bot (only when replacing). In `ready` linking succeeds after 4 s, a new chat
+  appears after 25 s and a pending action is approved "from Telegram" now and then.

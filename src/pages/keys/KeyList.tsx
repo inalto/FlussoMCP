@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Ban, Clock, Code2, Ellipsis, KeyRound, Plus, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { Ban, Clock, Code2, Ellipsis, KeyRound, Plus, Send, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useT, useLocalT } from "@/i18n";
 import { errorMessage } from "@/lib/api";
@@ -136,7 +136,7 @@ export function KeyList({ onNew, onUseInSnippets }: KeyListProps) {
                         key={l.id}
                         size="sm"
                         tone={l.kind === "approval" && key.scopes.approval === "auto_approve" ? "pending" : l.kind === "exec" ? (key.scopes.allow_execute ? "primary" : "info") : "outline"}
-                        icon={l.kind === "exec" ? key.scopes.allow_execute ? <ShieldAlert /> : <ShieldCheck /> : undefined}
+                        icon={l.kind === "exec" ? key.scopes.allow_execute ? <ShieldAlert /> : <ShieldCheck /> : l.kind === "telegram" ? <Send /> : undefined}
                       >
                         {l.text}
                       </Badge>

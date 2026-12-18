@@ -33,7 +33,7 @@ export function RuleDialog({ action, open, onOpenChange, onConfirm }: RuleDialog
   const toolLabel = meta.label ? t(meta.label) : (action?.tool ?? "");
   const hasKey = !!action?.api_key_id;
   const hasResource = !!action?.resource_id;
-  const resourceKindLabel = action?.resource_kind === "folder" ? t("rule.resource.folder") : t("rule.resource.mail_account");
+  const resourceKindLabel = t(`rule.resource.${action?.resource_kind ?? "mail_account"}`);
   const riskKey = action ? ruleRiskKey(action.tool) : null;
 
   const sentence = useMemo(() => {

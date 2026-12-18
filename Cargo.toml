@@ -5,6 +5,7 @@ members = [
     "crates/flusso-mail",
     "crates/flusso-files",
     "crates/flusso-engine",
+    "crates/flusso-telegram",
     "crates/flusso-bridge",
     "src-tauri",
 ]
@@ -24,6 +25,7 @@ flusso-core = { path = "crates/flusso-core" }
 flusso-mail = { path = "crates/flusso-mail" }
 flusso-files = { path = "crates/flusso-files" }
 flusso-engine = { path = "crates/flusso-engine" }
+flusso-telegram = { path = "crates/flusso-telegram" }
 
 # Shared third-party crates: use `dep.workspace = true` (add features locally if needed)
 tokio = { version = "1.54.2", features = ["sync", "rt", "macros", "time"] }

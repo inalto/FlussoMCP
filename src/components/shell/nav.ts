@@ -5,6 +5,7 @@ import {
   KeyRound,
   Mail,
   ScrollText,
+  Send,
   Settings,
   Tags,
   Wrench,
@@ -17,7 +18,7 @@ export interface NavItem {
   page: PageId;
   label: MessageKey;
   icon: LucideIcon;
-  /** Shortcut digit (Ctrl/Cmd + n). */
+  /** Shortcut digit (Ctrl/Cmd + n). The digits 1-9 follow the sidebar; Telegram, added later, has 0. */
   digit: number;
 }
 
@@ -39,6 +40,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { page: "mail", label: "nav.mail", icon: Mail, digit: 3 },
       { page: "folders", label: "nav.folders", icon: FolderTree, digit: 4 },
+      { page: "telegram", label: "nav.telegram", icon: Send, digit: 0 },
     ],
   },
   {

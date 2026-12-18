@@ -19,6 +19,7 @@ import QueuePage from "@/pages/queue";
 const ActivityPage = lazy(() => import("@/pages/activity"));
 const MailPage = lazy(() => import("@/pages/mail"));
 const FoldersPage = lazy(() => import("@/pages/folders"));
+const TelegramPage = lazy(() => import("@/pages/telegram"));
 const ToolsPage = lazy(() => import("@/pages/tools"));
 const GuidelinesPage = lazy(() => import("@/pages/guidelines"));
 const TagsPage = lazy(() => import("@/pages/tags"));
@@ -30,6 +31,7 @@ const PAGES: Record<PageId, ComponentType> = {
   activity: ActivityPage,
   mail: MailPage,
   folders: FoldersPage,
+  telegram: TelegramPage,
   tools: ToolsPage,
   guidelines: GuidelinesPage,
   tags: TagsPage,

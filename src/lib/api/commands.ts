@@ -59,6 +59,12 @@ import type {
   TagInput,
   TagTargetKind,
   TagWithUsage,
+  TelegramApprover,
+  TelegramChat,
+  TelegramChatAccess,
+  TelegramLink,
+  TelegramMessage,
+  TelegramStatus,
   ToolInfo,
   ToolSettingsPatch,
   UpdateStatus,
@@ -235,6 +241,41 @@ export interface Commands {
   update_skip_version: { args: NoArgs; result: UpdateStatus };
   /** "Più tardi": the release stays available, without further reminders in this run. */
   update_dismiss: { args: NoArgs; result: UpdateStatus };
+
+  // ------------------------------------------------------------------ Telegram
+  // Errors: `auth_failed` (token refused), `network`, `conflict` (webhook set, a different bot
+  // than the configured one, bot not online, too many approvers), `invalid_input`, `not_found`.
+  // Preferences go through `settings_update` (`telegram_*`), tags through `tags_set_for_target`
+  // with `target_kind: "telegram_chat"`.
+  /** Connection, bot identity, counts and the link code being waited for. */
+  telegram_status: { args: NoArgs; result: TelegramStatus };
+  /** Checks the token (getMe, no webhook), saves it in the vault and starts the service. The
+   *  token never comes back. Replacing it is allowed only for the same bot. */
+  telegram_connect: { args: { token: string }; result: TelegramStatus };
+  /** Forgets the bot: token, approvers, chats, messages, their tags and rules. */
+  telegram_disconnect: { args: NoArgs; result: TelegramStatus };
+  /** getMe with the saved token and a test message to every approver. */
+  telegram_test: { args: NoArgs; result: ConnectionTestResult };
+  /** A new one-time code (8 characters, 10 minutes, single use); cancels the previous one.
+   *  `conflict` unless the bot is online and fewer than 5 approvers are linked. */
+  telegram_link_start: { args: NoArgs; result: TelegramLink };
+  telegram_link_cancel: { args: NoArgs; result: null };
+  telegram_approvers_list: { args: NoArgs; result: TelegramApprover[] };
+  /** The buttons already sent to the approver stop working at once. */
+  telegram_approver_revoke: { args: { id: string }; result: null };
+  telegram_chats_list: { args: NoArgs; result: TelegramChat[] };
+  /** `allowed` exposes the chat to the AI (within the key scopes); back to `pending` hides it
+   *  and keeps its messages; `blocked` ignores it for good and deletes its messages. */
+  telegram_chat_set_access: { args: { id: string; access: TelegramChatAccess }; result: TelegramChat };
+  /** Forgets the chat and its messages. */
+  telegram_chat_delete: { args: { id: string }; result: null };
+  /** What the AI can read: the latest `limit` messages (default 50, max 500) older than the
+   *  message `before`, oldest first. `total > items.length` = there are older ones. */
+  telegram_messages_list: {
+    args: { chat_id: string; limit?: number | null; before?: string | null };
+    result: Page<TelegramMessage>;
+  };
+  telegram_messages_clear: { args: { chat_id: string }; result: null };
 }
 
 export type CommandName = keyof Commands;
@@ -255,6 +296,10 @@ export interface AppEvents {
   "update-status": UpdateStatus;
   /** Show the update dialog (tray entry "Aggiornamento disponibile…"). No payload. */
   "update-open": null;
+  /** Telegram connection, approvers, chats or link code changed: refresh status and lists. */
+  "telegram-status": TelegramStatus;
+  /** An approver was linked with the one-time code. */
+  "telegram-linked": TelegramApprover;
 }
 
 export type EventName = keyof AppEvents;

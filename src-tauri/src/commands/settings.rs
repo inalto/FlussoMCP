@@ -122,6 +122,9 @@ pub async fn config_import_apply(
     core.engine.events().publish(AppEvent::SettingsChanged(after.clone()));
     core.engine.publish_queue_changed();
     restart_if_needed(&core, &before, &after).await;
+    // The import may have brought a bot, switched it off or asked for a review of approvers
+    // and chats, whether or not the Telegram preferences changed.
+    core.telegram.refresh().await;
     Ok(report)
 }
 

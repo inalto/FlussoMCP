@@ -1,12 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
-import { ArrowUpCircle, CheckCheck, Keyboard, Languages, Monitor, Moon, Pause, Play, Plus, Sun, Timer, TimerOff, Zap } from "lucide-react";
+import { ArrowUpCircle, CheckCheck, Keyboard, Languages, Monitor, Moon, Pause, Play, Plus, Send, Sun, Timer, TimerOff, UserPlus, Zap } from "lucide-react";
 import { useT } from "@/i18n";
 import { navigate } from "@/lib/router";
 import { setUi, useUi } from "@/lib/ui-store";
 import { useApproveNext, useAutoApprove, useServerPause, useThemeControl, useUpdater } from "@/lib/controls";
 import { isInstalling, offeredVersion, paletteOpensDialog } from "@/lib/updates";
-import { useActionCounts, useSettings, useUpdateSettings } from "@/lib/api/hooks";
+import { useActionCounts, useSettings, useTelegramStatus, useUpdateSettings } from "@/lib/api/hooks";
+import { canLink, isConfigured } from "@/lib/telegram";
 import { ConfirmDialog, KbdCombo } from "@/components/ui";
 import { ALL_NAV_ITEMS } from "./nav";
 
@@ -20,6 +21,7 @@ export function CommandPalette() {
   const approveNext = useApproveNext();
   const { data: counts } = useActionCounts();
   const { data: settings } = useSettings();
+  const { data: telegram } = useTelegramStatus();
   const updateSettings = useUpdateSettings();
   const updater = useUpdater();
   const offered = paletteOpensDialog(updater.status) ? offeredVersion(updater.status) : null;
@@ -92,6 +94,12 @@ export function CommandPalette() {
               );
             })}
             <PaletteItem icon={<Plus />} label={t("palette.newKey")} onSelect={run(() => navigate("keys", { new: "1" }))} />
+            {telegram && !isConfigured(telegram) ? (
+              <PaletteItem icon={<Send />} label={t("palette.telegramSetup")} keywords={["telegram", "bot", "telefono", "phone"]} onSelect={run(() => navigate("telegram", { setup: "1" }))} />
+            ) : null}
+            {canLink(telegram) ? (
+              <PaletteItem icon={<UserPlus />} label={t("palette.telegramLink")} keywords={["telegram", "approvatore", "approver", "qr"]} onSelect={run(() => navigate("telegram", { link: "1" }))} />
+            ) : null}
           </Command.Group>
 
           <Command.Group heading={t("palette.group.appearance")}>

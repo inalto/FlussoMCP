@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use flusso_core::models::{
-    ApiKey, ApiKeyScopes, Folder, KeyApproval, MailAccount, Selector, TagTargetKind, ToolApproval, ToolInfo, ToolKind,
-    ToolSettings,
+    ApiKey, ApiKeyScopes, Folder, KeyApproval, MailAccount, Selector, TagTargetKind, TelegramChat, TelegramChatAccess,
+    TelegramScope, ToolApproval, ToolInfo, ToolKind, ToolSettings,
 };
 use flusso_core::{Result, Store, now};
 
@@ -42,6 +42,7 @@ pub fn unrestricted_key() -> ApiKey {
             folders: Selector::All,
             allow_execute: true,
             approval: KeyApproval::Inherit,
+            telegram: TelegramScope { chats: Selector::All, read: true, send: true },
         },
         note: None,
         expires_at: None,
@@ -137,6 +138,10 @@ pub fn availability(view: &ToolView, ctx: &CallContext) -> Availability {
     {
         return Availability::Hidden;
     }
+    if view.def.name.starts_with(catalog::TELEGRAM_TOOL_PREFIX) && !telegram_allows(scopes, view.def.name) {
+        // Without the Telegram permission the tool does not exist for this key.
+        return Availability::Hidden;
+    }
     if !view.settings.enabled {
         return Availability::Disabled;
     }
@@ -149,6 +154,21 @@ pub fn availability(view: &ToolView, ctx: &CallContext) -> Availability {
         }
     }
     Availability::Available
+}
+
+/// The Telegram permissions a tool needs, on top of the tool scope (DESIGN 11.10). Reading
+/// and sending are separate: a key that may only propose messages cannot read conversations.
+fn telegram_allows(scopes: &ApiKeyScopes, tool: &str) -> bool {
+    let tg = &scopes.telegram;
+    if tg.chats == Selector::None {
+        return false;
+    }
+    match tool {
+        catalog::names::TELEGRAM_LIST_CHATS => tg.read || tg.send,
+        catalog::names::TELEGRAM_READ_MESSAGES => tg.read,
+        catalog::names::TELEGRAM_SEND_MESSAGE => tg.send && scopes.allow_execute,
+        _ => false,
+    }
 }
 
 /// Tools the key can list and call.
@@ -174,16 +194,28 @@ pub fn visible_folders(store: &Store, key: &ApiKey) -> Result<Vec<Folder>> {
         .collect())
 }
 
+/// Telegram chats a key may use: allowed by the user and inside the key's chat selector.
+pub fn visible_chats(store: &Store, key: &ApiKey) -> Result<Vec<TelegramChat>> {
+    let tg = &key.scopes.telegram;
+    Ok(store
+        .list_telegram_chats()?
+        .into_iter()
+        .filter(|c| c.access == TelegramChatAccess::Allowed && tg.sees_chat(&c.id, &c.tag_ids))
+        .collect())
+}
+
 /// Tags "visible" to a key: tags of its visible tools, plus those of its accounts / folders
 /// when it has mail / file tools. With a `?tags=` filter, only the filtered ones (+ `sistema`).
 pub fn visible_tag_ids(store: &Store, ctx: &CallContext, tools: &[ToolView]) -> Result<Vec<String>> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     let mut has_mail = false;
     let mut has_files = false;
+    let mut has_telegram = false;
     for t in tools {
         set.extend(t.tag_ids.iter().cloned());
         has_mail |= t.def.name.starts_with("mail_");
         has_files |= t.def.name.starts_with("files_");
+        has_telegram |= t.def.name.starts_with(catalog::TELEGRAM_TOOL_PREFIX);
     }
     if has_mail {
         for a in visible_accounts(store, &ctx.key)? {
@@ -193,6 +225,11 @@ pub fn visible_tag_ids(store: &Store, ctx: &CallContext, tools: &[ToolView]) -> 
     if has_files {
         for f in visible_folders(store, &ctx.key)? {
             set.extend(f.tag_ids);
+        }
+    }
+    if has_telegram {
+        for c in visible_chats(store, &ctx.key)? {
+            set.extend(c.tag_ids);
         }
     }
     if let Some(filter) = &ctx.tag_filter {
@@ -290,6 +327,26 @@ pub fn resolve_folder(
         ))));
     }
     Ok(folder.clone())
+}
+
+/// Finds a Telegram chat by id or name among the allowed chats in the key's scope. Pending and
+/// blocked chats do not exist for the AI.
+pub fn resolve_chat(store: &Store, key: &ApiKey, input: &str) -> std::result::Result<TelegramChat, ToolError> {
+    let needle = input.trim();
+    let chats = visible_chats(store, key)?;
+    pick_by_name(
+        &chats,
+        needle,
+        |c: &TelegramChat| c.id.as_str(),
+        &[&|c: &TelegramChat| c.title.as_str(), &|c: &TelegramChat| c.username.as_deref().unwrap_or("\u{0}")],
+        "Telegram chat",
+    )?
+    .cloned()
+    .ok_or_else(|| {
+        ToolError::not_found(format!(
+            "Telegram chat '{needle}' not found or not accessible with this API key (see telegram_list_chats)"
+        ))
+    })
 }
 
 /// Re-checks, right before an approved action runs, that the key that asked for it may still

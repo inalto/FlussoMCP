@@ -15,11 +15,12 @@ test("only the structured flag marks a permanent deletion", () => {
 });
 
 test("rules that send mail or delete data get the extra warning", () => {
-  for (const tool of ["mail_send", "mail_reply", "mail_delete", "files_delete"]) assert.equal(ruleRiskKey(tool), `rule.risk.${tool}`);
-  for (const tool of ["mail_save_draft", "files_write", "files_mkdir", "unknown_tool"]) assert.equal(ruleRiskKey(tool), null);
+  for (const tool of ["mail_send", "mail_reply", "mail_delete", "files_delete", "telegram_send_message"]) assert.equal(ruleRiskKey(tool), `rule.risk.${tool}`);
+  for (const tool of ["mail_save_draft", "files_write", "files_mkdir", "telegram_read_messages", "unknown_tool"]) assert.equal(ruleRiskKey(tool), null);
 });
 
 test("every rule describes its real breadth, unknown tools included", () => {
   assert.equal(ruleScopeKey("files_write"), "rule.scope.files_write");
+  assert.equal(ruleScopeKey("telegram_send_message"), "rule.scope.telegram_send_message");
   assert.equal(ruleScopeKey("some_future_tool"), "rule.scope.other");
 });

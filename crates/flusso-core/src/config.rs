@@ -124,8 +124,24 @@ pub struct ConfigBundle {
     pub auto_rules: Vec<AutoRule>,
     #[serde(default)]
     pub guidelines: Vec<Guideline>,
+    /// Telegram chats the user allowed or blocked (never approvers, messages or the bot identity).
+    #[serde(default)]
+    pub telegram_chats: Vec<TelegramChatExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<EncryptedSecrets>,
+}
+
+/// A Telegram chat in an export: what is needed to recognise it again, nothing about its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramChatExport {
+    pub id: String,
+    pub tg_chat_id: i64,
+    pub kind: TelegramChatKind,
+    pub title: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// `allowed` or `blocked`. An allowed chat is imported as `pending`.
+    pub access: TelegramChatAccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +163,8 @@ pub struct ImportCounts {
     pub auto_rules: u32,
     pub guidelines: u32,
     pub secrets: u32,
+    #[serde(default)]
+    pub telegram_chats: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +298,26 @@ pub fn export_config(store: &Store, vault: Option<&SecretVault>, passphrase: Opt
     let defaults = Settings::default();
     settings.server.paused = defaults.server.paused;
     settings.approval.auto_all_until = defaults.approval.auto_all_until;
+    // Chats the user decided about; pending ones (anybody can write to a bot) stay out.
+    let telegram_chats: Vec<TelegramChatExport> = store
+        .list_telegram_chats()?
+        .into_iter()
+        .filter(|c| c.access != TelegramChatAccess::Pending)
+        .map(|c| TelegramChatExport {
+            id: c.id,
+            tg_chat_id: c.tg_chat_id,
+            kind: c.kind,
+            title: c.title,
+            username: c.username,
+            access: c.access,
+        })
+        .collect();
+    let exported_chats: HashSet<&str> = telegram_chats.iter().map(|c| c.id.as_str()).collect();
+    let taggings = store
+        .list_taggings()?
+        .into_iter()
+        .filter(|t| t.target_kind != TagTargetKind::TelegramChat || exported_chats.contains(t.target_id.as_str()))
+        .collect();
     Ok(ConfigBundle {
         format_version: CONFIG_FORMAT_VERSION,
         app: APP_MARKER.into(),
@@ -287,7 +325,7 @@ pub fn export_config(store: &Store, vault: Option<&SecretVault>, passphrase: Opt
         exported_at: now(),
         settings,
         tags: store.list_tags()?,
-        taggings: store.list_taggings()?,
+        taggings,
         mail_accounts: store.list_mail_accounts()?,
         categories: store.list_categories()?,
         folders: store.list_folders()?,
@@ -295,6 +333,7 @@ pub fn export_config(store: &Store, vault: Option<&SecretVault>, passphrase: Opt
         tool_settings: store.list_tool_settings()?,
         auto_rules: store.list_auto_rules()?,
         guidelines: store.list_guidelines()?,
+        telegram_chats,
         secrets,
     })
 }
@@ -349,6 +388,7 @@ fn bundle_counts(b: &ConfigBundle) -> ImportCounts {
         auto_rules: b.auto_rules.len() as u32,
         guidelines: b.guidelines.len() as u32,
         secrets: b.secrets.as_ref().map_or(0, |s| s.count),
+        telegram_chats: b.telegram_chats.len() as u32,
     }
 }
 
@@ -478,6 +518,18 @@ fn plan_import(conn: &rusqlite::Connection, bundle: &ConfigBundle) -> Result<Imp
                 k.key.name
             ));
         }
+        let tg = &k.key.scopes.telegram;
+        if tg.chats != Selector::None && (tg.read || tg.send) && k.key.revoked_at.is_none() {
+            warnings.push(format!(
+                "ATTENZIONE: la chiave API «{}» ha permessi Telegram ({}) sulle chat che autorizzi",
+                k.key.name,
+                match (tg.read, tg.send) {
+                    (true, true) => "leggere i messaggi e proporre invii",
+                    (true, false) => "leggere i messaggi",
+                    _ => "proporre invii",
+                }
+            ));
+        }
         if k.key.scopes.allow_execute && k.key.revoked_at.is_none() {
             warnings.push(format!(
                 "ATTENZIONE: la chiave API «{}» può chiedere azioni esecutive (invio email, scrittura e \
@@ -533,8 +585,28 @@ fn plan_import(conn: &rusqlite::Connection, bundle: &ConfigBundle) -> Result<Imp
             ));
         }
     }
+    if bundle.telegram_chats.iter().any(|c| c.access == TelegramChatAccess::Allowed) {
+        warnings.push(
+            "Le chat Telegram del file arrivano come «nuove»: l'IA non le vede finché non le autorizzi di nuovo \
+             nella pagina Telegram."
+                .to_owned(),
+        );
+    }
+    // The names of the secrets are encrypted with the rest: before the passphrase is given
+    // nobody can tell whether a bot token is among them, so the user is told what it would mean.
+    let local_bot: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE ref = ?1)", [TELEGRAM_SECRET_REF], |r| r.get(0))?;
+    if bundle.secrets.is_some() && !local_bot {
+        warnings.push(TELEGRAM_TOKEN_PREVIEW_WARNING.to_owned());
+    }
     Ok(ImportPlan { skipped_keys, dropped_secrets, warnings })
 }
+
+/// Shown before an import that may bring a bot token (see [`plan_import`]).
+const TELEGRAM_TOKEN_PREVIEW_WARNING: &str = "ATTENZIONE: se tra le password del file c'è il token di un bot Telegram, \
+     viene importato (a bot spento). Chiunque abbia questo file e la sua passphrase può usare quel bot: leggere i \
+     messaggi che riceve e scrivere a suo nome. Se il file è passato da altre mani, rigenera il token da BotFather \
+     (/revoke) prima di riaccendere il bot.";
 
 /// Applies a bundle in one transaction (see module docs). With encrypted secrets in the
 /// bundle: `passphrase` + `vault` import them (wrong passphrase -> `WrongPassphrase`, nothing
@@ -577,10 +649,22 @@ pub fn apply_import(
         }
     };
 
-    let (counts, plan) = store.with_tx(|tx| {
+    let (counts, plan, telegram_warnings) = store.with_tx(|tx| {
         // Reviewed against the state before any change (replace mode deletes first).
         let plan = plan_import(tx, bundle)?;
         let mut counts = ImportCounts::default();
+        let mut telegram_warnings: Vec<String> = Vec::new();
+        // The local bot always wins: a file never replaces the bot of this installation.
+        let local_bot: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secrets WHERE ref = ?1)",
+            [TELEGRAM_SECRET_REF],
+            |r| r.get(0),
+        )?;
+        let imports_bot = !local_bot && sealed.iter().any(|(r, _)| r == TELEGRAM_SECRET_REF);
+        if local_bot && sealed.iter().any(|(r, _)| r == TELEGRAM_SECRET_REF) {
+            telegram_warnings
+                .push("Il bot Telegram del file non è stato importato: resta quello già configurato qui.".into());
+        }
         if mode == ImportMode::Replace {
             tx.execute_batch(
                 "DELETE FROM taggings; DELETE FROM auto_rules; DELETE FROM tool_settings; DELETE FROM guidelines;
@@ -622,6 +706,24 @@ pub fn apply_import(
             counts.tags += 1;
         }
         let map_tag = |id: &str| tag_map.get(id).cloned().unwrap_or_else(|| id.to_owned());
+
+        // Telegram chats: matched by Telegram id; never allowed by an import.
+        let mut chat_map: HashMap<String, String> = HashMap::new();
+        for c in &bundle.telegram_chats {
+            let title = crate::telegram::clean_label(&c.title);
+            let local = crate::store::upsert_imported_chat(
+                tx,
+                &c.id,
+                c.tg_chat_id,
+                c.kind,
+                if title.is_empty() { "Chat" } else { &title },
+                c.username.as_deref(),
+                c.access,
+            )?;
+            chat_map.insert(c.id.clone(), local);
+            counts.telegram_chats += 1;
+        }
+        let map_chat = |id: &str| chat_map.get(id).cloned().unwrap_or_else(|| id.to_owned());
 
         // Categories (same strategy).
         let mut cat_map: HashMap<String, String> = HashMap::new();
@@ -686,11 +788,21 @@ pub fn apply_import(
                 continue;
             }
             let mut k = k.clone();
-            for sel in [&mut k.key.scopes.tools, &mut k.key.scopes.mail_accounts, &mut k.key.scopes.folders] {
+            for sel in [
+                &mut k.key.scopes.tools,
+                &mut k.key.scopes.mail_accounts,
+                &mut k.key.scopes.folders,
+                &mut k.key.scopes.telegram.chats,
+            ] {
                 if let Some(ids) = sel.tag_ids_mut() {
                     for id in ids.iter_mut() {
                         *id = map_tag(id);
                     }
+                }
+            }
+            if let Selector::Only(ids) = &mut k.key.scopes.telegram.chats {
+                for id in ids.iter_mut() {
+                    *id = map_chat(id);
                 }
             }
             // An imported key never skips the approval queue on its own.
@@ -713,7 +825,11 @@ pub fn apply_import(
 
         for r in &bundle.auto_rules {
             tx.execute("DELETE FROM auto_rules WHERE id = ?1", [&r.id])?;
-            crate::store::insert_rule(tx, r)?;
+            let mut r = r.clone();
+            if r.resource_kind == Some(ResourceKind::TelegramChat) {
+                r.resource_id = r.resource_id.as_deref().map(map_chat);
+            }
+            crate::store::insert_rule(tx, &r)?;
             counts.auto_rules += 1;
         }
 
@@ -729,7 +845,12 @@ pub fn apply_import(
         targets.extend(bundle.folders.iter().map(|f| (TagTargetKind::Folder, f.id.clone())));
         targets.extend(bundle.guidelines.iter().map(|g| (TagTargetKind::Guideline, g.id.clone())));
         targets.extend(bundle.tool_settings.iter().map(|t| (TagTargetKind::Tool, t.tool.clone())));
-        targets.extend(bundle.taggings.iter().map(|t| (t.target_kind, t.target_id.clone())));
+        let map_target = |kind: TagTargetKind, id: &str| match kind {
+            TagTargetKind::TelegramChat => map_chat(id),
+            _ => id.to_owned(),
+        };
+        targets.extend(bundle.telegram_chats.iter().map(|c| (TagTargetKind::TelegramChat, map_chat(&c.id))));
+        targets.extend(bundle.taggings.iter().map(|t| (t.target_kind, map_target(t.target_kind, &t.target_id))));
         for (kind, id) in &targets {
             tx.execute(
                 "DELETE FROM taggings WHERE target_kind = ?1 AND target_id = ?2",
@@ -740,7 +861,7 @@ pub fn apply_import(
             let n = tx.execute(
                 "INSERT OR IGNORE INTO taggings(tag_id, target_kind, target_id)
                  SELECT ?1, ?2, ?3 WHERE EXISTS(SELECT 1 FROM tags WHERE id = ?1)",
-                params![map_tag(&t.tag_id), t.target_kind.as_str(), t.target_id],
+                params![map_tag(&t.tag_id), t.target_kind.as_str(), map_target(t.target_kind, &t.target_id)],
             )?;
             counts.taggings += n as u32;
         }
@@ -748,7 +869,10 @@ pub fn apply_import(
         if settings_ok {
             // Never exposes the server on the network: the current LAN setting is kept.
             let mut imported = bundle_settings.clone();
-            imported.server.bind_lan = crate::store::read_settings_conn(tx)?.server.bind_lan;
+            let current = crate::store::read_settings_conn(tx)?;
+            imported.server.bind_lan = current.server.bind_lan;
+            // The Telegram preferences belong to this installation (who gets what, how much detail).
+            imported.telegram = current.telegram;
             crate::store::write_settings(tx, &imported)?;
         }
 
@@ -760,16 +884,31 @@ pub fn apply_import(
         }
 
         for (r, s) in &sealed {
+            if r == TELEGRAM_SECRET_REF && !imports_bot {
+                continue;
+            }
             crate::store::put_secret_raw_conn(tx, r, &s.nonce, &s.ciphertext)?;
             counts.secrets += 1;
+        }
+        if imports_bot {
+            // A bot can be polled by one installation at a time, and this file may come from
+            // another computer: the bot arrives switched off until the user has had a look.
+            mark_telegram_for_review(tx)?;
+            telegram_warnings.push(
+                "ATTENZIONE: il token di un bot Telegram è stato importato, a bot spento. Chiunque abbia questo \
+                 file e la sua passphrase può usare quel bot: se il file è passato da altre mani, rigenera il \
+                 token da BotFather (/revoke) e incollalo nella pagina Telegram. Poi controlla approvatori e chat \
+                 e riaccendi il bot. Un bot può essere usato da una sola installazione alla volta."
+                    .into(),
+            );
         }
 
         if mode == ImportMode::Replace {
             tx.execute(
-                "DELETE FROM secrets WHERE ref != ?1 AND ref NOT IN (
+                "DELETE FROM secrets WHERE ref != ?1 AND ref != ?2 AND ref NOT IN (
                     SELECT secret_ref FROM mail_accounts WHERE secret_ref IS NOT NULL
                     UNION SELECT secret_ref FROM folders WHERE secret_ref IS NOT NULL)",
-                [CANARY_REF],
+                [CANARY_REF, TELEGRAM_SECRET_REF],
             )?;
         }
         tx.execute(
@@ -782,11 +921,29 @@ pub fn apply_import(
             [],
         )?;
         crate::store::reseed_builtin_tags(tx)?;
-        Ok((counts, plan))
+        Ok((counts, plan, telegram_warnings))
     })?;
+    // After the import the answer is known: the "if there is a token" notice has done its job.
     let mut all = plan.warnings;
+    all.retain(|w| w != TELEGRAM_TOKEN_PREVIEW_WARNING);
+    all.extend(telegram_warnings);
     all.extend(warnings);
     Ok(ImportReport { mode, counts, warnings: all })
+}
+
+/// Switches the bot off and asks for a review of approvers and chats (after an import that
+/// brought a token, and after every restore). Works on any schema version: only `settings`.
+fn mark_telegram_for_review(conn: &rusqlite::Connection) -> Result<()> {
+    use crate::store::setting_keys as keys;
+    for (key, value) in [(keys::TELEGRAM_ENABLED, "false"), (keys::INTERNAL_TELEGRAM_REVIEW, "true")] {
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+    }
+    // The update offset of another moment (or another bot) must not be reused.
+    conn.execute("DELETE FROM settings WHERE key = ?1", [keys::INTERNAL_TELEGRAM_OFFSET])?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -999,6 +1156,15 @@ pub fn apply_pending_restore(paths: &DataPaths) -> Result<Option<String>> {
         {
             let conn = rusqlite::Connection::open(&staged)?;
             crate::store::void_unfinished_actions(&conn)?;
+            // An old backup can bring back a removed approver, and the bot may be in use by
+            // another installation by now: it stays off until the user has reviewed it.
+            let has_bot: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE ref = ?1)", [TELEGRAM_SECRET_REF], |r| {
+                    r.get(0)
+                })?;
+            if has_bot {
+                mark_telegram_for_review(&conn)?;
+            }
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
         for ext in ["db.restoring-wal", "db.restoring-shm"] {
@@ -1035,7 +1201,7 @@ fn csv_field(s: &str) -> String {
 
 /// Activity entries as CSV (header + one row each, RFC 4180, UTF-8).
 pub fn activity_to_csv(entries: &[ActivityEntry]) -> String {
-    let mut out = String::from("ts,kind,tool,api_key,summary,ok,error,duration_ms,action_id\r\n");
+    let mut out = String::from("ts,kind,tool,api_key,summary,ok,error,duration_ms,action_id,origin,actor\r\n");
     for e in entries {
         let row = [
             crate::util::ts_to_sql(&e.ts),
@@ -1047,6 +1213,8 @@ pub fn activity_to_csv(entries: &[ActivityEntry]) -> String {
             e.error.clone().unwrap_or_default(),
             e.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
             e.action_id.clone().unwrap_or_default(),
+            e.origin.map(|o| o.as_str().to_owned()).unwrap_or_default(),
+            e.actor.clone().unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
         out.push_str("\r\n");
@@ -1166,7 +1334,7 @@ mod tests {
         let a = &t.list_mail_accounts().unwrap()[0];
         assert_eq!(a.tag_ids, vec![local.id.clone()], "remapped onto the existing tag");
         assert_eq!(a.secret_ref, None, "dangling secret ref cleared");
-        assert_eq!(t.list_tags().unwrap().len(), 4);
+        assert_eq!(t.list_tags().unwrap().len(), 5);
         match &t.list_api_keys().unwrap()[0].scopes.folders {
             Selector::Tags(ids) => assert_eq!(ids, &vec![local.id.clone()]),
             other => panic!("unexpected {other:?}"),
@@ -1181,24 +1349,13 @@ mod tests {
         let extra = s.create_tag(&TagInput { name: "extra".into(), color: "#333".into(), description: None }).unwrap();
         s.create_mail_account(&crate::store::test_inputs::mail_input("Altro")).unwrap();
         v.put("mail:orphan", "x").unwrap();
-        s.insert_activity(&NewActivity {
-            api_key_id: None,
-            api_key_name: None,
-            kind: ActivityKind::System,
-            tool: None,
-            summary: "start".into(),
-            ok: true,
-            error: None,
-            duration_ms: None,
-            action_id: None,
-        })
-        .unwrap();
+        s.insert_activity(&NewActivity::system("start")).unwrap();
 
         let r = apply_import(&s, Some(&v), &b, ImportMode::Replace, None).unwrap();
         assert_eq!(r.mode, ImportMode::Replace);
         assert_eq!(s.list_mail_accounts().unwrap().len(), 1);
         assert!(s.get_tag(&extra.id).is_err());
-        assert!(s.list_tags().unwrap().iter().filter(|t| t.builtin).count() == 3);
+        assert!(s.list_tags().unwrap().iter().filter(|t| t.builtin).count() == 4);
         assert_eq!(s.list_activity(&ActivityFilter::default()).unwrap().total, 1, "history kept");
         // the account's own secret survives (same id), the orphan is gone
         let a = &s.list_mail_accounts().unwrap()[0];
@@ -1307,7 +1464,7 @@ mod tests {
         let pending = s.insert_action(&crate::store::test_inputs::new_action("mail_send")).unwrap();
         let b = backup_now(&s, &paths.backups_dir(), 3).unwrap();
         // after the backup the action was approved and executed
-        assert!(s.approve_action(&pending.id, &DecidedBy::User, None).unwrap());
+        assert!(s.approve_action(&pending.id, &Decider::user(), None).unwrap());
         drop(s);
         schedule_restore(&paths, &b.file_name).unwrap();
         apply_pending_restore(&paths).unwrap();
@@ -1316,7 +1473,192 @@ mod tests {
         let a = s.get_action(&pending.id).unwrap();
         assert_eq!(a.status, ActionStatus::Cancelled, "it must not be approvable a second time");
         assert_eq!(a.decision_note.as_deref(), Some(crate::store::RESTORED_NOTE));
-        assert!(!s.approve_action(&pending.id, &DecidedBy::User, None).unwrap());
+        assert!(!s.approve_action(&pending.id, &Decider::user(), None).unwrap());
+    }
+
+    /// A store with a connected bot, one approver, an allowed chat with a message and a tag,
+    /// a blocked chat, a pending chat, a rule and a key scoped to the allowed chat.
+    fn with_telegram() -> (Store, SecretVault, TelegramChat) {
+        let (s, v) = populated();
+        v.put(TELEGRAM_SECRET_REF, "123456:SECRET-bot-token").unwrap();
+        s.set_telegram_bot(&TelegramBot {
+            id: 1,
+            username: "b_bot".into(),
+            name: "B".into(),
+            can_read_group_messages: None,
+        })
+        .unwrap();
+        s.set_telegram_offset(77).unwrap();
+        s.link_telegram_approver(10, 10, "Zelinda", None).unwrap();
+        let chat = s.observe_telegram_chat(-5, TelegramChatKind::Group, "Famiglia", None).unwrap();
+        let chat = s.set_telegram_chat_access(&chat.id, TelegramChatAccess::Allowed).unwrap();
+        s.insert_telegram_message(&crate::store::NewTelegramMessage {
+            chat_id: chat.id.clone(),
+            tg_message_id: 1,
+            direction: TelegramDirection::In,
+            sender_tg_id: Some(3),
+            sender_name: Some("Ermenegilda".into()),
+            sender_username: None,
+            sender_is_bot: false,
+            kind: TelegramMessageKind::Text,
+            text: "testo privato della chat".into(),
+            date: now(),
+            reply_to_tg_message_id: None,
+            action_id: None,
+        })
+        .unwrap();
+        let tag = s.find_tag_by_name("lavoro").unwrap().unwrap();
+        s.set_tags_for_target(TagTargetKind::TelegramChat, &chat.id, std::slice::from_ref(&tag.id)).unwrap();
+        let blocked = s.observe_telegram_chat(-6, TelegramChatKind::Group, "Spam", None).unwrap();
+        s.set_telegram_chat_access(&blocked.id, TelegramChatAccess::Blocked).unwrap();
+        let pending = s.observe_telegram_chat(-7, TelegramChatKind::Private, "Sconosciuto", None).unwrap();
+        s.set_tags_for_target(TagTargetKind::TelegramChat, &pending.id, std::slice::from_ref(&tag.id)).unwrap();
+        s.create_auto_rule(&AutoRuleInput {
+            tool: "telegram_send_message".into(),
+            api_key_id: None,
+            resource_kind: Some(ResourceKind::TelegramChat),
+            resource_id: Some(chat.id.clone()),
+            note: None,
+            enabled: true,
+        })
+        .unwrap();
+        let scopes = ApiKeyScopes {
+            telegram: TelegramScope { chats: Selector::Only(vec![chat.id.clone()]), read: true, send: true },
+            ..Default::default()
+        };
+        s.create_api_key(&ApiKeyInput { name: "Tg".into(), scopes, note: None, expires_at: None }).unwrap();
+        s.update_settings(&SettingsPatch { telegram_detail: Some(TelegramDetail::Preview), ..Default::default() })
+            .unwrap();
+        (s, v, chat)
+    }
+
+    #[test]
+    fn telegram_export_holds_no_people_no_messages_and_no_clear_token() {
+        let (s, v, chat) = with_telegram();
+        let plain = export_config(&s, Some(&v), None).unwrap();
+        let json = bundle_to_json(&plain).unwrap();
+        for secret in
+            ["SECRET-bot-token", "testo privato", "Zelinda", "Ermenegilda", "Sconosciuto", "b_bot", "internal."]
+        {
+            assert!(!json.contains(secret), "{secret} must not be exported");
+        }
+        assert_eq!(plain.telegram_chats.len(), 2, "allowed and blocked, not pending");
+        assert!(plain.telegram_chats.iter().any(|c| c.id == chat.id && c.access == TelegramChatAccess::Allowed));
+        let chat_tags: Vec<_> =
+            plain.taggings.iter().filter(|t| t.target_kind == TagTargetKind::TelegramChat).collect();
+        assert_eq!(chat_tags.len(), 1, "tags of pending chats stay out");
+        assert_eq!(parse_bundle(&json).unwrap(), plain);
+        // with a passphrase the token travels encrypted only
+        let enc = export_config(&s, Some(&v), Some("long enough")).unwrap();
+        assert!(!bundle_to_json(&enc).unwrap().contains("SECRET-bot-token"));
+        assert_eq!(enc.secrets.as_ref().unwrap().count, 2);
+        // bundles written before the integration still parse
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("telegram_chats");
+        old["settings"].as_object_mut().unwrap().remove("telegram");
+        assert!(parse_bundle(&old.to_string()).unwrap().telegram_chats.is_empty());
+    }
+
+    #[test]
+    fn telegram_import_into_a_fresh_store_arrives_switched_off() {
+        let (s, v, chat) = with_telegram();
+        let b = export_config(&s, Some(&v), Some("long enough")).unwrap();
+        let t = store();
+        let tv = SecretVault::with_key(t.clone(), [5u8; 32]).unwrap();
+        let p = preview_import(&t, &b).unwrap();
+        assert_eq!(p.counts.telegram_chats, 2);
+        assert!(p.warnings.iter().any(|w| w.contains("chat Telegram")));
+        assert!(p.warnings.iter().any(|w| w.contains("permessi Telegram")));
+        // the preview says what a bot token in the file means, before the user confirms
+        assert!(p.warnings.iter().any(|w| w.contains("token di un bot Telegram") && w.contains("BotFather")));
+        let plain = export_config(&s, Some(&v), None).unwrap();
+        assert!(!preview_import(&t, &plain).unwrap().warnings.iter().any(|w| w.contains("token di un bot")));
+
+        let r = apply_import(&t, Some(&tv), &b, ImportMode::Merge, Some("long enough")).unwrap();
+        assert_eq!(r.counts.telegram_chats, 2);
+        let about_token: Vec<_> = r.warnings.iter().filter(|w| w.contains("token di un bot Telegram")).collect();
+        assert_eq!(about_token.len(), 1, "{:?}", r.warnings);
+        assert!(about_token[0].contains("è stato importato, a bot spento") && about_token[0].contains("/revoke"));
+        assert_eq!(tv.get(TELEGRAM_SECRET_REF).unwrap().unwrap().as_str(), "123456:SECRET-bot-token");
+        let st = t.get_settings().unwrap();
+        assert!(!st.telegram.enabled, "an imported bot never starts on its own");
+        assert_eq!(st.telegram.detail, TelegramDetail::Summary, "telegram.* preferences are not imported");
+        assert!(t.telegram_needs_review().unwrap());
+        assert_eq!(t.telegram_bot().unwrap(), None);
+        assert_eq!(t.telegram_offset().unwrap(), None);
+        assert!(t.list_telegram_approvers().unwrap().is_empty(), "an import never creates approvers");
+        // the allowed chat must be allowed again; the blocked one stays blocked
+        let chats = t.list_telegram_chats().unwrap();
+        let imported = chats.iter().find(|c| c.tg_chat_id == -5).unwrap();
+        assert_eq!((imported.access, imported.message_count), (TelegramChatAccess::Pending, 0));
+        assert_eq!(imported.id, chat.id);
+        assert_eq!(imported.tag_ids.len(), 1);
+        assert_eq!(chats.iter().find(|c| c.tg_chat_id == -6).unwrap().access, TelegramChatAccess::Blocked);
+        assert_eq!(chats.len(), 2);
+    }
+
+    #[test]
+    fn telegram_import_keeps_the_local_bot_and_remaps_chats() {
+        let (s, v, chat) = with_telegram();
+        let b = export_config(&s, Some(&v), Some("long enough")).unwrap();
+        let t = store();
+        let tv = SecretVault::with_key(t.clone(), [6u8; 32]).unwrap();
+        tv.put(TELEGRAM_SECRET_REF, "999:LOCAL").unwrap();
+        // the same Telegram chat is already known here under another id, and allowed
+        let local = t.observe_telegram_chat(-5, TelegramChatKind::Group, "Famiglia", None).unwrap();
+        t.set_telegram_chat_access(&local.id, TelegramChatAccess::Allowed).unwrap();
+        assert_ne!(local.id, chat.id);
+        // and the chat blocked in the file is allowed here: the file can only restrict
+        let spam = t.observe_telegram_chat(-6, TelegramChatKind::Group, "Spam", None).unwrap();
+        t.set_telegram_chat_access(&spam.id, TelegramChatAccess::Allowed).unwrap();
+
+        for mode in [ImportMode::Merge, ImportMode::Replace] {
+            let r = apply_import(&t, Some(&tv), &b, mode, Some("long enough")).unwrap();
+            assert!(r.warnings.iter().any(|w| w.contains("resta quello già configurato")), "{:?}", r.warnings);
+            assert!(!r.warnings.iter().any(|w| w.contains("token di un bot Telegram")), "{:?}", r.warnings);
+            assert_eq!(tv.get(TELEGRAM_SECRET_REF).unwrap().unwrap().as_str(), "999:LOCAL", "{mode:?}");
+            assert!(t.get_settings().unwrap().telegram.enabled, "the local bot is left as it is");
+            assert!(!t.telegram_needs_review().unwrap());
+            let got = t.get_telegram_chat(&local.id).unwrap();
+            assert_eq!(got.access, TelegramChatAccess::Allowed, "already allowed here: stays allowed");
+            assert_eq!(got.tag_ids.len(), 1, "tags follow the chat under its local id");
+            assert_eq!(t.get_telegram_chat(&spam.id).unwrap().access, TelegramChatAccess::Blocked);
+            let rule = t.list_auto_rules().unwrap().into_iter().find(|r| r.tool == "telegram_send_message").unwrap();
+            assert_eq!(rule.resource_id.as_deref(), Some(local.id.as_str()));
+            let key = t.list_api_keys().unwrap().into_iter().find(|k| k.name == "Tg").unwrap();
+            assert_eq!(key.scopes.telegram.chats, Selector::Only(vec![local.id.clone()]));
+        }
+    }
+
+    #[test]
+    fn restore_switches_the_bot_off_until_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::at(dir.path());
+        paths.ensure().unwrap();
+        let s = Store::open(paths.db_path()).unwrap();
+        let b0 = backup_now(&s, &paths.backups_dir(), 5).unwrap();
+        // without a bot a restore changes nothing about Telegram
+        drop(s);
+        schedule_restore(&paths, &b0.file_name).unwrap();
+        apply_pending_restore(&paths).unwrap();
+        let s = Store::open(paths.db_path()).unwrap();
+        assert!(s.get_settings().unwrap().telegram.enabled);
+        assert!(!s.telegram_needs_review().unwrap());
+
+        s.put_secret_raw(TELEGRAM_SECRET_REF, b"n", b"c").unwrap();
+        s.set_telegram_offset(5).unwrap();
+        let (removed, _) = s.link_telegram_approver(10, 10, "Rimosso dopo", None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let b1 = backup_now(&s, &paths.backups_dir(), 5).unwrap();
+        s.delete_telegram_approver(&removed.id).unwrap();
+        drop(s);
+        schedule_restore(&paths, &b1.file_name).unwrap();
+        apply_pending_restore(&paths).unwrap();
+        let s = Store::open(paths.db_path()).unwrap();
+        assert_eq!(s.list_telegram_approvers().unwrap().len(), 1, "the backup brought the approver back");
+        assert!(!s.get_settings().unwrap().telegram.enabled, "so the bot stays off");
+        assert!(s.telegram_needs_review().unwrap());
+        assert_eq!(s.telegram_offset().unwrap(), None);
     }
 
     #[test]
@@ -1396,9 +1738,13 @@ mod tests {
             error: Some("=HYPERLINK()".into()),
             duration_ms: Some(5),
             action_id: None,
+            origin: Some(ActivityOrigin::Telegram),
+            actor: Some("Mario, Rossi".into()),
         };
         let csv = activity_to_csv(&[e]);
         assert!(csv.starts_with("ts,kind,"));
+        assert!(csv.lines().next().unwrap().ends_with(",action_id,origin,actor"));
+        assert!(csv.trim_end().ends_with(",telegram,\"Mario, Rossi\""));
         assert!(csv.contains("\"Cerca \"\"fattura\"\", 2026\""));
         assert!(csv.contains(",'=HYPERLINK(),"));
     }

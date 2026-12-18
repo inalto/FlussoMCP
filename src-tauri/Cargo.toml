@@ -22,6 +22,7 @@ flusso-core.workspace = true
 flusso-engine.workspace = true
 flusso-files.workspace = true
 flusso-mail.workspace = true
+flusso-telegram.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 serde.workspace = true
 serde_json.workspace = true

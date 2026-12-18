@@ -438,6 +438,9 @@ impl UpdateService {
             }
         }
         let Some(core) = self.app.try_state::<AppState>().and_then(|s| s.try_core()) else { return };
+        // Telegram: once per version too, and only if the user asked for it (checked there).
+        let (telegram, announced) = (core.telegram.clone(), version.to_owned());
+        tauri::async_runtime::spawn(async move { telegram.notify_update(&announced).await });
         let Ok(settings) = core.store.get_settings() else { return };
         if !settings.notifications.enabled || crate::events::window_in_front(&self.app) {
             return;
@@ -531,6 +534,8 @@ impl UpdateService {
             if restart_server && let Err(e) = core.engine.start().await {
                 tracing::error!(error = %e, "MCP server not restarted after a failed update");
             }
+            // Held stopped in `install`; starts again only if the settings say so.
+            core.telegram.release().await;
             svc.set_status(UpdateStatus::Error { message, version: Some(version) });
         });
         Ok(self.status())
@@ -573,6 +578,9 @@ impl UpdateService {
                 "Il server MCP non si è fermato in tempo: l'aggiornamento è stato annullato, riprova.".to_owned()
             );
         }
+        // Until here the bot answered the taps with "update in progress"; from now on it is off
+        // and stays off whatever setting is saved meanwhile, until the restart or `release`.
+        core.telegram.stop_and_hold().await;
         // Approvals are held, so these counts only go down: wait for the actions that were
         // already approved or executing to finish before the restart cuts them off.
         let deadline = Instant::now() + DRAIN_TIMEOUT;

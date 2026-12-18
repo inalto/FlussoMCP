@@ -2,7 +2,7 @@
 // Run with `npm test` (node's test runner, TypeScript stripped natively).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { changedKeys, isTransientError, withEditedBody, type JsonObject } from "./argsEditing.ts";
+import { TELEGRAM_TEXT_MAX, changedKeys, editorKind, isTransientError, textLength, withEditedBody, type JsonObject } from "./argsEditing.ts";
 
 const original: JsonObject = { account: "lavoro", to: ["a@b.it"], subject: "Preventivo", body: "Totale 1.200 €", body_html: "<p>Totale 1.200 €</p>" };
 
@@ -31,4 +31,22 @@ test("network and timeout preview errors are not 'invalid arguments'", () => {
   assert.equal(isTransientError({ code: "invalid_input", message: "subject is empty" }), false);
   assert.equal(isTransientError({ code: "path_escapes_root", message: "../x" }), false);
   assert.equal(isTransientError(new Error("boom")), false);
+});
+
+test("a Telegram message gets the text editor, anything odd falls back to JSON", () => {
+  assert.equal(editorKind("telegram_send_message", { chat: "Famiglia", text: "Ciao" }), "telegram");
+  assert.equal(editorKind("telegram_send_message", { chat: "Famiglia" }), "json");
+  assert.equal(editorKind("telegram_send_message", "Ciao"), "json");
+  assert.equal(editorKind("telegram_read_messages", { chat: "Famiglia", text: "x" }), "json");
+  assert.equal(editorKind("mail_send", { to: ["a@b.it"], body: "x" }), "email");
+});
+
+test("Telegram text is counted in UTF-16 units, like Telegram does", () => {
+  assert.equal(textLength("ciao"), 4);
+  assert.equal(textLength("àè"), 2);
+  assert.equal(textLength("🐈"), 2);
+  assert.equal(textLength("x".repeat(TELEGRAM_TEXT_MAX)), 4096);
+  // 3000 emoji look short by code point but are 6000 units: over the limit
+  assert.ok(textLength("😀".repeat(3000)) > TELEGRAM_TEXT_MAX);
+  assert.equal(textLength("😀".repeat(2048)), TELEGRAM_TEXT_MAX);
 });

@@ -19,6 +19,7 @@ mod guidelines;
 mod mail;
 mod settings;
 mod tags;
+mod telegram;
 mod tools;
 
 use std::path::{Path, PathBuf};
@@ -40,6 +41,10 @@ pub(crate) use folders::{get_folder_conn, insert_category, insert_folder};
 pub(crate) use guidelines::insert_guideline;
 pub(crate) use mail::{get_conn as get_account_conn, insert_account};
 pub(crate) use settings::{read_settings as read_settings_conn, validate as settings_validate};
+pub(crate) use telegram::upsert_imported_chat;
+pub use telegram::{
+    MAX_APPROVERS, MAX_PENDING_CHATS, NewTelegramMessage, NoticeItem, NoticeItemState, NoticeKind, TelegramNotice,
+};
 pub(crate) use tools::{insert_rule, upsert_tool_settings};
 
 /// Writes every non-runtime setting (import).
@@ -54,7 +59,11 @@ use crate::util::{Timestamp, ts_from_sql, ts_to_sql};
 /// Current schema version (`PRAGMA user_version` after migrations).
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_initial.sql"),
+    include_str!("migrations/0002_telegram.sql"),
+    include_str!("migrations/0003_telegram_labels.sql"),
+];
 
 /// Thread-safe, cheaply cloneable handle to the database.
 #[derive(Clone)]
@@ -198,6 +207,7 @@ pub(crate) fn reseed_builtin_tags(c: &Connection) -> Result<()> {
         (TAG_EMAIL_ID, "email", "#0B6E79", "Strumenti e account di posta"),
         (TAG_FILE_ID, "file", "#4FC3CC", "Strumenti e cartelle di file"),
         (TAG_SYSTEM_ID, "sistema", "#64748B", "Strumenti di sistema di FlussoMCP"),
+        (TAG_TELEGRAM_ID, "telegram", "#229ED9", "Strumenti e chat di Telegram"),
     ] {
         c.execute(
             "INSERT INTO tags(id, name, color, description, builtin) VALUES (?1, ?2, ?3, ?4, 1)
@@ -371,6 +381,82 @@ mod tests {
         assert_eq!(fk, 1);
     }
 
+    /// A database at schema 1 with tags, taggings, rules, keys, actions and activity is
+    /// migrated in place: nothing is lost and the new kinds are accepted.
+    #[test]
+    fn migrates_schema_1_keeping_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute_batch(
+                "INSERT INTO tags(id, name, color, description, builtin) VALUES ('t1', 'lavoro', '#111111', NULL, 0);
+                 INSERT INTO taggings(tag_id, target_kind, target_id) VALUES ('t1', 'tool', 'mail_send');
+                 INSERT INTO taggings(tag_id, target_kind, target_id) VALUES ('t1', 'folder', 'f1');
+                 INSERT INTO auto_rules(id, tool, api_key_id, resource_kind, resource_id, note, enabled, created_at, hits)
+                   VALUES ('r1', 'mail_send', NULL, 'mail_account', 'a1', 'nota', 1, '2026-01-01T00:00:00.000Z', 7);
+                 INSERT INTO api_keys(id, name, prefix, hash, scopes, created_at)
+                   VALUES ('k1', 'Vecchia', 'fmcp_abcd', 'h', '{\"tools\":{\"mode\":\"all\"},\"mail_accounts\":{\"mode\":\"all\"},\"folders\":{\"mode\":\"all\"},\"allow_execute\":true,\"approval\":\"inherit\"}', '2026-01-01T00:00:00.000Z');
+                 INSERT INTO actions(id, created_at, tool, args, summary, status, decided_by)
+                   VALUES ('ac1', '2026-01-01T00:00:00.000Z', 'mail_send', '{}', 'Invia', 'done', 'user');
+                 INSERT INTO activity(id, ts, kind, summary, ok) VALUES ('l1', '2026-01-01T00:00:00.000Z', 'system', 'Avvio', 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(s.tags_for_target(TagTargetKind::Tool, "mail_send").unwrap(), vec!["t1"]);
+        assert_eq!(s.tags_for_target(TagTargetKind::Folder, "f1").unwrap(), vec!["t1"]);
+        let rules = s.list_auto_rules().unwrap();
+        assert_eq!((rules.len(), rules[0].hits, rules[0].resource_kind), (1, 7, Some(ResourceKind::MailAccount)));
+        let a = s.get_action("ac1").unwrap();
+        assert_eq!((a.decided_by, a.decided_by_name), (Some(DecidedBy::User), None));
+        let l = s.get_activity("l1").unwrap();
+        assert_eq!((l.origin, l.actor), (None, None));
+        // an existing key gets no Telegram permission
+        let k = s.get_api_key("k1").unwrap();
+        assert_eq!(k.scopes.telegram, TelegramScope::default());
+        // the new kinds pass the rebuilt CHECK constraints
+        s.set_tags_for_target(TagTargetKind::TelegramChat, "c1", &["t1".into(), TAG_TELEGRAM_ID.into()]).unwrap();
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT INTO auto_rules(id, tool, resource_kind, resource_id, enabled, created_at, hits)
+                 VALUES ('r2', 'telegram_send_message', 'telegram_chat', 'c1', 1, '2026-01-01T00:00:00.000Z', 0)",
+                [],
+            )?;
+            assert!(c.execute("INSERT INTO taggings(tag_id, target_kind, target_id) VALUES ('t1', 'nope', 'x')", []).is_err());
+            let idx: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('taggings_target', 'auto_rules_tool')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(idx, 2);
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.get_tag(TAG_TELEGRAM_ID).unwrap().builtin);
+        assert_eq!(s.get_settings().unwrap().telegram, TelegramSettings::default());
+    }
+
+    /// A user tag already named `telegram` stays the user's: no builtin is forced over it.
+    #[test]
+    fn telegram_tag_does_not_replace_a_user_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute("INSERT INTO tags(id, name, color, builtin) VALUES ('mine', 'telegram', '#000000', 0)", [])
+                .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert!(s.get_tag(TAG_TELEGRAM_ID).is_err());
+        assert!(!s.get_tag("mine").unwrap().builtin);
+    }
+
     #[test]
     fn newer_schema_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,6 +475,7 @@ mod tests {
         assert!(names.contains(&"email".to_string()));
         assert!(names.contains(&"file".to_string()));
         assert!(names.contains(&"sistema".to_string()));
+        assert!(names.contains(&"telegram".to_string()));
         let cats: Vec<String> = s.list_categories().unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(cats, vec!["Documenti", "Progetti", "Archivio"]);
         assert_eq!(s.get_settings().unwrap(), Settings::default());

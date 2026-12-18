@@ -17,7 +17,7 @@ import {
 } from "@tanstack/react-query";
 import { invoke, listen, type FlussoApiError } from "./index";
 import type { CommandArgs, CommandName, CommandResult } from "./commands";
-import type { Action, ActionFilter, ActivityFilter, Page, ServerInfo, Settings, UpdateStatus } from "./types";
+import type { Action, ActionFilter, ActivityFilter, Page, ServerInfo, Settings, TelegramStatus, UpdateStatus } from "./types";
 
 // ---------------------------------------------------------------------------------------------
 // Query keys
@@ -48,6 +48,11 @@ export const qk = {
   backups: ["backups"] as const,
   appInfo: ["app-info"] as const,
   updateStatus: ["update-status"] as const,
+  telegram: ["telegram"] as const,
+  telegramStatus: ["telegram", "status"] as const,
+  telegramApprovers: ["telegram", "approvers"] as const,
+  telegramChats: ["telegram", "chats"] as const,
+  telegramMessages: (chatId: string) => ["telegram", "messages", chatId] as const,
 };
 
 type QueryKeyRoot = readonly unknown[];
@@ -174,6 +179,29 @@ export function useUpdateStatus() {
   return useQuery({ queryKey: qk.updateStatus, queryFn: () => invoke("update_status"), staleTime: Infinity });
 }
 
+/** Bot connection, counts and the link code being waited for; kept fresh by `telegram-status`. */
+export function useTelegramStatus() {
+  return useQuery({ queryKey: qk.telegramStatus, queryFn: () => invoke("telegram_status"), staleTime: Infinity });
+}
+
+export function useTelegramApprovers(options?: { enabled?: boolean }) {
+  return useQuery({ queryKey: qk.telegramApprovers, queryFn: () => invoke("telegram_approvers_list"), enabled: options?.enabled ?? true });
+}
+
+export function useTelegramChats(options?: { enabled?: boolean }) {
+  return useQuery({ queryKey: qk.telegramChats, queryFn: () => invoke("telegram_chats_list"), enabled: options?.enabled ?? true });
+}
+
+/** What the AI can read of one chat: the latest `limit` stored messages, oldest first. */
+export function useTelegramMessages(chatId: string | null | undefined, limit = 100) {
+  return useQuery({
+    queryKey: [...qk.telegramMessages(chatId ?? ""), limit],
+    queryFn: () => invoke("telegram_messages_list", { chat_id: chatId as string, limit }),
+    enabled: !!chatId,
+    placeholderData: keepPreviousData,
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mutations
 // ---------------------------------------------------------------------------------------------
@@ -212,15 +240,16 @@ const INVALIDATES: Partial<Record<CommandName, QueryKeyRoot[]>> = {
   guidelines_reorder: [qk.guidelines, ["guidelines-preview"]],
   tag_create: [qk.tags],
   tag_update: [qk.tags],
-  tag_delete: [qk.tags, qk.tools, qk.mailAccounts, qk.folders, qk.guidelines, ["guidelines-preview"]],
-  tags_set_for_target: [qk.tags, qk.tools, qk.mailAccounts, qk.folders, qk.guidelines, ["guidelines-preview"]],
+  tag_delete: [qk.tags, qk.tools, qk.mailAccounts, qk.folders, qk.guidelines, qk.telegramChats, ["guidelines-preview"]],
+  tags_set_for_target: [qk.tags, qk.tools, qk.mailAccounts, qk.folders, qk.guidelines, qk.telegramChats, ["guidelines-preview"]],
   api_key_create: [qk.apiKeys],
   api_key_update: [qk.apiKeys, ["guidelines-preview"]],
   // Revoking or deleting a key cancels its pending actions.
   api_key_revoke: [qk.apiKeys, qk.actions, qk.actionCounts],
   api_key_delete: [qk.apiKeys, qk.autoRules, qk.actions, qk.actionCounts],
   server_restart: [qk.serverInfo],
-  settings_update: [qk.settings, qk.serverInfo],
+  // `telegram_enabled` starts or stops the bot.
+  settings_update: [qk.settings, qk.serverInfo, qk.telegramStatus],
   config_import_apply: [
     qk.settings,
     qk.tags,
@@ -231,13 +260,26 @@ const INVALIDATES: Partial<Record<CommandName, QueryKeyRoot[]>> = {
     qk.tools,
     qk.autoRules,
     qk.guidelines,
+    qk.telegram,
     ["guidelines-preview"],
   ],
   backup_now: [qk.backups],
   backup_restore: [qk.appInfo],
   backup_restore_cancel: [qk.appInfo],
   update_skip_version: [qk.settings],
+  telegram_connect: [qk.telegram],
+  // Forgetting the bot also drops the chats from tags, rules and key scopes.
+  telegram_disconnect: [qk.telegram, qk.tags, qk.autoRules, qk.apiKeys],
+  telegram_link_start: [qk.telegramStatus],
+  telegram_link_cancel: [qk.telegramStatus],
+  telegram_approver_revoke: [qk.telegramApprovers, qk.telegramStatus],
+  telegram_chat_set_access: [qk.telegram],
+  telegram_chat_delete: [qk.telegram, qk.tags, qk.autoRules],
+  telegram_messages_clear: [qk.telegram],
 };
+
+/** Commands whose result is the new Telegram status. */
+const TELEGRAM_STATUS_COMMANDS: ReadonlySet<CommandName> = new Set(["telegram_connect", "telegram_disconnect"]);
 
 /**
  * Commands whose result is the new updater state. Not `update_install`: it returns as the
@@ -272,6 +314,9 @@ export function useApiMutation<K extends CommandName>(
       }
       if (UPDATE_COMMANDS.has(name)) {
         client.setQueryData(qk.updateStatus, data as UpdateStatus);
+      }
+      if (TELEGRAM_STATUS_COMMANDS.has(name)) {
+        client.setQueryData(qk.telegramStatus, data as TelegramStatus);
       }
       await options?.onSuccess?.(data, variables, onMutateResult, context);
       void invalidateFor(client, name);
@@ -315,6 +360,16 @@ export function useApiEvents(): void {
       }),
       listen("update-status", (status) => {
         client.setQueryData(qk.updateStatus, status);
+      }),
+      listen("telegram-status", (status) => {
+        client.setQueryData(qk.telegramStatus, status);
+        // The same event announces new approvers, new chats and new messages.
+        void client.invalidateQueries({ queryKey: qk.telegramApprovers });
+        void client.invalidateQueries({ queryKey: qk.telegramChats });
+        void client.invalidateQueries({ queryKey: ["telegram", "messages"] });
+      }),
+      listen("telegram-linked", () => {
+        void client.invalidateQueries({ queryKey: qk.telegramApprovers });
       }),
     ];
     return () => offs.forEach((off) => off());

@@ -55,6 +55,11 @@
   --info-soft: #e8effd;
   --info-fg: #1d4ed8;
 
+  /* Telegram family (tool tiles, chat bubbles): sky blue, distinct from info. */
+  --telegram: #1d8cc4;
+  --telegram-soft: #e1f2fb;
+  --telegram-fg: #0e5a82; /* on telegram-soft: 6.4:1 */
+
   --neutral-soft: #eef0f3;
   --neutral-fg: #4f5967;
 
@@ -121,6 +126,10 @@
   --info-soft: rgb(107 156 245 / 0.14);
   --info-fg: #9dbdf8;
 
+  --telegram: #54b8ea;
+  --telegram-soft: rgb(34 158 217 / 0.16);
+  --telegram-fg: #8fd0f3;
+
   --neutral-soft: rgb(176 185 198 / 0.12);
   --neutral-fg: #b0b9c6;
 
@@ -177,6 +186,9 @@
   --color-info: var(--info);
   --color-info-soft: var(--info-soft);
   --color-info-fg: var(--info-fg);
+  --color-telegram: var(--telegram);
+  --color-telegram-soft: var(--telegram-soft);
+  --color-telegram-fg: var(--telegram-fg);
   --color-neutral-soft: var(--neutral-soft);
   --color-neutral-fg: var(--neutral-fg);
   --color-diff-add-bg: var(--diff-add-bg);

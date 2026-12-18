@@ -1,8 +1,11 @@
 import { useState } from "react";
-import { Bell, BellOff } from "lucide-react";
+import { ArrowRight, Bell, BellOff } from "lucide-react";
 import { useLocalT } from "@/i18n";
 import { errorMessage, isTauri } from "@/lib/api";
-import { useSettings, useUpdateSettings } from "@/lib/api/hooks";
+import { useSettings, useTelegramStatus, useUpdateSettings } from "@/lib/api/hooks";
+import { navigate } from "@/lib/router";
+import { isConfigured } from "@/lib/telegram";
+import { telegramMessages } from "@/pages/telegram/messages";
 import type { Language, SettingsPatch, Theme } from "@/lib/api/types";
 import { Button, SegmentedControl, Switch, toast } from "@/components/ui";
 import { settingsMessages } from "./messages";
@@ -119,6 +122,8 @@ export function NotificationsSection() {
   };
 
   const enabled = settings?.notifications.enabled ?? true;
+  const telegram = useTelegramStatus().data;
+  const tgt = useLocalT(telegramMessages);
   return (
     <SettingsSection id="notifications" title={lt("secNotifications")} description={lt("secNotificationsDesc")}>
       <SettingRow title={lt("notifications")} description={lt("notificationsDesc")} htmlFor="set-notify">
@@ -128,6 +133,14 @@ export function NotificationsSection() {
           </Button>
           <Switch id="set-notify" aria-label={lt("notifications")} checked={enabled} disabled={!settings} onCheckedChange={(v) => void save({ notifications_enabled: v }).catch(() => undefined)} />
         </div>
+      </SettingRow>
+      <SettingRow
+        title={lt("telegramRow")}
+        description={telegram && isConfigured(telegram) && telegram.bot ? lt("telegramRowOn", { username: telegram.bot.username, state: tgt(`state.${telegram.connection.state}`) }) : lt("telegramRowOff")}
+      >
+        <Button size="sm" variant="secondary" iconRight={<ArrowRight />} onClick={() => navigate("telegram", telegram && isConfigured(telegram) ? undefined : { setup: "1" })}>
+          {telegram && isConfigured(telegram) ? lt("telegramRowOpen") : lt("telegramRowSetup")}
+        </Button>
       </SettingRow>
     </SettingsSection>
   );

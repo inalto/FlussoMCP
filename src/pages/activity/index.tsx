@@ -27,12 +27,13 @@ import {
   toast,
 } from "@/components/ui";
 import { ActivityDetail } from "./ActivityDetail";
-import { KindBadge, kindIcon } from "./parts";
+import { KindBadge, OriginBadge, kindIcon } from "./parts";
 import { activityMessages } from "./messages";
 
 const ALL = "__all";
 type KindFilter = "all" | ActivityKind;
 type Outcome = typeof ALL | "ok" | "error";
+type Origin = typeof ALL | "telegram";
 type Period = typeof ALL | "today" | "24h" | "7d" | "30d" | "custom";
 
 const PAGE_SIZE = 100;
@@ -65,6 +66,7 @@ export default function ActivityPage() {
   const [tool, setTool] = useState<string>(ALL);
   const [keyId, setKeyId] = useState<string>(ALL);
   const [outcome, setOutcome] = useState<Outcome>(ALL);
+  const [origin, setOrigin] = useState<Origin>(ALL);
   const [period, setPeriod] = useState<Period>(ALL);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -102,20 +104,22 @@ export default function ActivityPage() {
       tool: tool === ALL ? null : tool,
       api_key_id: keyId === ALL ? null : keyId,
       ok: outcome === ALL ? null : outcome === "ok",
+      origin: origin === ALL ? null : origin,
       search: debouncedSearch.trim() || null,
       since: rangeInvalid ? null : since,
       until,
     }),
-    [kind, tool, keyId, outcome, debouncedSearch, since, until, rangeInvalid],
+    [kind, tool, keyId, outcome, origin, debouncedSearch, since, until, rangeInvalid],
   );
 
-  const filtersActive = kind !== "all" || tool !== ALL || keyId !== ALL || outcome !== ALL || period !== ALL || search.trim() !== "";
+  const filtersActive = kind !== "all" || tool !== ALL || keyId !== ALL || outcome !== ALL || origin !== ALL || period !== ALL || search.trim() !== "";
   const resetFilters = () => {
     setSearch("");
     setKind("all");
     setTool(ALL);
     setKeyId(ALL);
     setOutcome(ALL);
+    setOrigin(ALL);
     setPeriod(ALL);
     setFrom("");
     setTo("");
@@ -299,6 +303,17 @@ export default function ActivityPage() {
                 { value: "error", label: lt("outcomeError") },
               ]}
             />
+            <Select<Origin>
+              value={origin}
+              onValueChange={setOrigin}
+              aria-label={lt("originLabel")}
+              size="sm"
+              className="w-[160px]"
+              options={[
+                { value: ALL, label: lt("originAll") },
+                { value: "telegram", label: lt("originTelegram") },
+              ]}
+            />
             <Select<Period>
               value={period}
               onValueChange={setPeriod}
@@ -441,7 +456,10 @@ function EntryRow({ entry, focused, onSelect }: { entry: ActivityEntry; focused:
         <Icon />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate text-base text-fg">{entry.summary}</p>
+        <p className="flex min-w-0 items-center gap-2 text-base text-fg">
+          <span className="truncate">{entry.summary}</span>
+          {entry.origin === "telegram" ? <OriginBadge actor={entry.actor} size="sm" /> : null}
+        </p>
         <p className={cn("truncate text-sm", entry.ok ? "text-fg-subtle" : "text-danger-fg")}>
           {entry.ok ? (toolLabel ?? lt("noKey")) : (entry.error ?? toolLabel)}
           {entry.ok && entry.tool && toolLabel !== entry.tool ? <span className="ml-1.5 font-mono text-xs text-fg-faint">{entry.tool}</span> : null}
