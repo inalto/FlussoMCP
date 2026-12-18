@@ -58,7 +58,7 @@ export const it = {
 
   // Navigation
   "nav.main": "Navigazione principale",
-  "nav.queue": "Coda",
+  "nav.queue": "Flusso",
   "nav.activity": "Attività",
   "nav.mail": "Email",
   "nav.folders": "Cartelle",
@@ -409,7 +409,7 @@ export const it = {
   "palette.searchShort": "Cerca o esegui…",
   "palette.placeholder": "Cosa vuoi fare? Es. «pausa», «storico», «tema scuro»",
   "palette.empty": "Nessun comando trovato",
-  "palette.group.queue": "Coda",
+  "palette.group.queue": "Flusso",
   "palette.group.navigate": "Vai a",
   "palette.group.appearance": "Aspetto",
   "palette.group.help": "Aiuto",
@@ -430,7 +430,7 @@ export const it = {
   // Shortcuts
   "shortcuts.title": "Scorciatoie da tastiera",
   "shortcuts.group.general": "Generali",
-  "shortcuts.group.queue": "Coda",
+  "shortcuts.group.queue": "Flusso",
   "shortcuts.palette": "Palette comandi",
   "shortcuts.help": "Questo elenco",
   "shortcuts.navigate": "Vai alle sezioni",

@@ -53,7 +53,7 @@ export const en: Record<MessageKey, string> = {
   "common.unsavedChanges": "Unsaved changes",
 
   "nav.main": "Main navigation",
-  "nav.queue": "Queue",
+  "nav.queue": "Flow",
   "nav.activity": "Activity",
   "nav.mail": "Email",
   "nav.folders": "Folders",
@@ -391,7 +391,7 @@ export const en: Record<MessageKey, string> = {
   "palette.searchShort": "Search or run…",
   "palette.placeholder": "What do you want to do? E.g. “pause”, “history”, “dark theme”",
   "palette.empty": "No commands found",
-  "palette.group.queue": "Queue",
+  "palette.group.queue": "Flow",
   "palette.group.navigate": "Go to",
   "palette.group.appearance": "Appearance",
   "palette.group.help": "Help",
@@ -411,7 +411,7 @@ export const en: Record<MessageKey, string> = {
 
   "shortcuts.title": "Keyboard shortcuts",
   "shortcuts.group.general": "General",
-  "shortcuts.group.queue": "Queue",
+  "shortcuts.group.queue": "Flow",
   "shortcuts.palette": "Command palette",
   "shortcuts.help": "This list",
   "shortcuts.navigate": "Go to sections",
