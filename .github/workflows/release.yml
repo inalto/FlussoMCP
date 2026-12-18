@@ -6,7 +6,7 @@ name: Release
 # Flow (no job ever races on latest.json):
 #   1. release  - creates (or reuses) a DRAFT release for the tag;
 #   2. bundle   - four parallel builds upload installers, update packages and their .sig files
-#                 to that draft (tauri-action's own latest.json upload is off);
+#                 to that draft;
 #   3. publish  - assembles latest.json from the .sig assets, checks that every platform is
 #                 there with a package signed for the tag's version, verifies each package
 #                 against the pubkey in tauri.conf.json (what the app will check), uploads it
@@ -178,8 +178,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.release.outputs.release_id }}
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: true
+          # tauri-action also uploads its own latest.json; the publish job replaces it with
+          # the verified one before the release leaves draft.
+          includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 

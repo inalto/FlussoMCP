@@ -103,6 +103,14 @@ function sameVersion(a, b) {
  * compares with the announced one) under its own file name; the result also lists the chosen
  * package of each platform in `packages` (not part of latest.json).
  */
+/**
+ * tauri-action renames the macOS package after signing (`FlussoMCP.app.tar.gz` becomes
+ * `FlussoMCP_aarch64.app.tar.gz`), so the signed name may lack the architecture suffix.
+ */
+function sameFile(signed, asset) {
+  return signed === asset || signed === asset.replace(/_(aarch64|x64|x86_64|universal)(?=\.app\.tar\.gz$)/, "");
+}
+
 export function buildManifest({ repo, tag, version, notes, pubDate, assets, signatures }) {
   const names = new Set(assets.map((a) => a.name));
   const platforms = {};
@@ -116,7 +124,7 @@ export function buildManifest({ repo, tag, version, notes, pubDate, assets, sign
       try {
         const f = trustedFields(signatures.get(`${n}.sig`));
         signedFor.set(n, f.get("version") ?? "(none)");
-        return sameVersion(f.get("version"), version) && (!f.has("file") || f.get("file") === n);
+        return sameVersion(f.get("version"), version) && (!f.has("file") || sameFile(f.get("file"), n));
       } catch {
         signedFor.set(n, "(unreadable signature)");
         return false;
@@ -361,6 +369,9 @@ function selfTest() {
   const mixed = new Map(signatures);
   mixed.set(`${files[4]}.sig`, fakeSig(files[3], "0.2.0"));
   throws(() => buildManifest({ ...input, signatures: mixed }), /Linux/, "signature of another file");
+  const renamed = new Map(signatures);
+  renamed.set(`${files[2]}.sig`, fakeSig("FlussoMCP.app.tar.gz", "0.2.0"));
+  check(buildManifest({ ...input, signatures: renamed }).manifest.platforms["darwin-aarch64"], "macOS package renamed by tauri-action after signing");
 
   // versions and notes
   check(compareVersions("v0.2.1", "v0.2.0") > 0 && compareVersions("0.2.0", "v0.10.0") < 0, "numeric comparison");
