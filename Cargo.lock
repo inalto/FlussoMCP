@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "flusso-core",
@@ -1506,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ammonia",
  "async-trait",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-files"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "flusso-mail"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ammonia",
  "async-imap",
