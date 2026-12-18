@@ -69,6 +69,7 @@ export function seedSettings(): Settings {
     backup: { auto: true, keep: 7 },
     app: { close_to_tray: true },
     notifications: { enabled: true },
+    updates: { auto_check: true, skipped_version: null },
   };
 }
 

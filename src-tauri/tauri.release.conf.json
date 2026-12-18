@@ -1,5 +1,13 @@
 {
   "bundle": {
-    "externalBin": ["binaries/flusso-bridge"]
+    "externalBin": [
+      "binaries/flusso-bridge"
+    ],
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    }
   }
 }

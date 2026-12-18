@@ -10,6 +10,7 @@ import { Spinner, Toaster, TooltipProvider } from "@/components/ui";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { CommandPalette } from "@/components/shell/CommandPalette";
 import { ShortcutsOverlay } from "@/components/shell/ShortcutsOverlay";
+import { UpdateDialog } from "@/components/shell/UpdateDialog";
 import { ErrorBoundary } from "@/components/shell/ErrorBoundary";
 import { ALL_NAV_ITEMS } from "@/components/shell/nav";
 import QueuePage from "@/pages/queue";
@@ -96,6 +97,7 @@ function Shell() {
       </main>
       <CommandPalette />
       <ShortcutsOverlay />
+      <UpdateDialog />
     </div>
   );
 }

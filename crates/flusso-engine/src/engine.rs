@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, Weak};
 use std::time::{Duration, Instant};
 
 use flusso_core::backend::{NoopSecretSink, SecretSink, StorageCtx};
@@ -42,6 +42,8 @@ pub const MAX_CALL_WAIT: Duration = Duration::from_secs(45);
 const UNSAVED_ID: &str = "unsaved";
 /// Max characters of an error stored on an action / activity row.
 const ERROR_MAX_CHARS: usize = 2000;
+/// Refusal of an approval while [`Engine::hold_approvals`] is on (translated by the shell).
+pub const APPROVALS_HELD: &str = "an update is being installed: approvals are paused until the app restarts";
 
 /// Result of a tool call as given to the MCP client.
 #[derive(Debug, Clone, PartialEq)]
@@ -205,6 +207,11 @@ pub(crate) struct Inner {
     /// failures were not logged since (a client hammering with bad keys must not grow the
     /// database by one row per request).
     auth_log: Mutex<(Option<Instant>, u64)>,
+    /// `true` while an update is being installed: no action may become approved (by the user or
+    /// automatically), so nothing starts executing right before the restart. The lock is held
+    /// (read) across the check and the state change of every approval, so once
+    /// [`Engine::hold_approvals`] returns no approval is half-way through.
+    approval_hold: RwLock<bool>,
 }
 
 /// At most one `auth` failure row per this interval (the others are counted in the next one).
@@ -212,6 +219,10 @@ const AUTH_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_lock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Inner {
@@ -350,6 +361,7 @@ impl Engine {
                 lifecycle: tokio::sync::Mutex::new(Lifecycle { server: None, housekeeping: None }),
                 initialized: AtomicBool::new(false),
                 auth_log: Mutex::new((None, 0)),
+                approval_hold: RwLock::new(false),
             }),
         }
     }
@@ -360,6 +372,20 @@ impl Engine {
 
     pub fn events(&self) -> &EventBus {
         &self.inner.events
+    }
+
+    /// Turns the approval hold on or off (on while an update is being installed). While on,
+    /// the user's approvals are refused with [`APPROVALS_HELD`] and calls that would be
+    /// approved automatically (key, tool policy, auto-approve window, rules) wait in the queue
+    /// instead. Returns once no approval is in progress: after `hold_approvals(true)` the
+    /// counts of approved / executing actions can only go down.
+    pub fn hold_approvals(&self, on: bool) {
+        *self.inner.approval_hold.write().unwrap_or_else(|e| e.into_inner()) = on;
+    }
+
+    /// Whether [`Engine::hold_approvals`] is on.
+    pub fn approvals_held(&self) -> bool {
+        *read_lock(&self.inner.approval_hold)
     }
 
     // ------------------------------------------------------------------------------ lifecycle
@@ -840,36 +866,45 @@ impl Engine {
             }
         };
         let settings = self.inner.store.get_settings()?;
-        let resource = prepared.resource.clone();
-        let decision = decide(
-            key.scopes.approval,
-            settings.approval.auto_all_until.is_active(now()),
-            view.settings.approval,
-            || {
-                self.inner.store.find_matching_rule(
-                    def.name,
-                    Some(&key.id),
-                    resource.as_ref().map(|r| r.kind),
-                    resource.as_ref().map(|r| r.id.as_str()),
-                )
-            },
-        )?;
-        let expires_at =
-            decision.is_none().then(|| now() + chrono::Duration::hours(i64::from(settings.approval.expire_hours)));
         let Prepared { summary, preview, resource } = prepared;
-        let action = self.inner.store.insert_action(&NewAction {
-            api_key_id: Some(key.id.clone()),
-            api_key_name: Some(key.name.clone()),
-            tool: def.name.to_owned(),
-            args,
-            summary: summary.clone(),
-            preview,
-            resource_kind: resource.as_ref().map(|r| r.kind),
-            resource_id: resource.as_ref().map(|r| r.id.clone()),
-            resource_label: resource.as_ref().map(|r| r.label.clone()),
-            expires_at,
-            decision: decision.clone(),
-        })?;
+        let (decision, action) = {
+            // While an update installs nothing is approved automatically: the action waits in
+            // the queue (and survives the restart). Held across the insert, see `approval_hold`.
+            let held = read_lock(&self.inner.approval_hold);
+            let decision = if *held {
+                None
+            } else {
+                decide(
+                    key.scopes.approval,
+                    settings.approval.auto_all_until.is_active(now()),
+                    view.settings.approval,
+                    || {
+                        self.inner.store.find_matching_rule(
+                            def.name,
+                            Some(&key.id),
+                            resource.as_ref().map(|r| r.kind),
+                            resource.as_ref().map(|r| r.id.as_str()),
+                        )
+                    },
+                )?
+            };
+            let expires_at =
+                decision.is_none().then(|| now() + chrono::Duration::hours(i64::from(settings.approval.expire_hours)));
+            let action = self.inner.store.insert_action(&NewAction {
+                api_key_id: Some(key.id.clone()),
+                api_key_name: Some(key.name.clone()),
+                tool: def.name.to_owned(),
+                args,
+                summary: summary.clone(),
+                preview,
+                resource_kind: resource.as_ref().map(|r| r.kind),
+                resource_id: resource.as_ref().map(|r| r.id.clone()),
+                resource_label: resource.as_ref().map(|r| r.label.clone()),
+                expires_at,
+                decision: decision.clone(),
+            })?;
+            (decision, action)
+        };
         self.inner.publish_queue();
         match decision {
             Some(d) => {
@@ -993,7 +1028,14 @@ impl Engine {
 
     async fn approve_as(&self, id: &str, by: &DecidedBy, note: Option<String>) -> Result<Action> {
         let note = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
-        if !self.inner.store.approve_action(id, by, note.as_deref())? {
+        let approved = {
+            let held = read_lock(&self.inner.approval_hold);
+            if *held {
+                return Err(CoreError::Conflict(APPROVALS_HELD.into()));
+            }
+            self.inner.store.approve_action(id, by, note.as_deref())?
+        };
+        if !approved {
             return Err(self.not_pending(id));
         }
         self.inner.publish_queue();

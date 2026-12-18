@@ -17,7 +17,7 @@ import {
 } from "@tanstack/react-query";
 import { invoke, listen, type FlussoApiError } from "./index";
 import type { CommandArgs, CommandName, CommandResult } from "./commands";
-import type { Action, ActionFilter, ActivityFilter, Page, ServerInfo, Settings } from "./types";
+import type { Action, ActionFilter, ActivityFilter, Page, ServerInfo, Settings, UpdateStatus } from "./types";
 
 // ---------------------------------------------------------------------------------------------
 // Query keys
@@ -47,6 +47,7 @@ export const qk = {
   settings: ["settings"] as const,
   backups: ["backups"] as const,
   appInfo: ["app-info"] as const,
+  updateStatus: ["update-status"] as const,
 };
 
 type QueryKeyRoot = readonly unknown[];
@@ -168,6 +169,11 @@ export function useAppInfo() {
   return useQuery({ queryKey: qk.appInfo, queryFn: () => invoke("app_info"), staleTime: 60_000 });
 }
 
+/** Updater state, kept fresh by `update-status` events. */
+export function useUpdateStatus() {
+  return useQuery({ queryKey: qk.updateStatus, queryFn: () => invoke("update_status"), staleTime: Infinity });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mutations
 // ---------------------------------------------------------------------------------------------
@@ -230,7 +236,17 @@ const INVALIDATES: Partial<Record<CommandName, QueryKeyRoot[]>> = {
   backup_now: [qk.backups],
   backup_restore: [qk.appInfo],
   backup_restore_cancel: [qk.appInfo],
+  update_skip_version: [qk.settings],
 };
+
+/**
+ * Commands whose result is the new updater state. Not `update_install`: it returns as the
+ * download starts, and its reply can arrive after `update-status` events that are newer (Tauri
+ * does not order replies and events), e.g. an immediate download error, which the stale
+ * "downloading" reply would hide behind a dialog that cannot be closed. During an install the
+ * events are the only source of truth.
+ */
+const UPDATE_COMMANDS: ReadonlySet<CommandName> = new Set(["update_check", "update_skip_version", "update_dismiss"]);
 
 export function invalidateFor(client: QueryClient, name: CommandName): Promise<void> {
   const keys = INVALIDATES[name] ?? [];
@@ -253,6 +269,9 @@ export function useApiMutation<K extends CommandName>(
     onSuccess: async (data, variables, onMutateResult, context) => {
       if (name === "settings_update" || name === "auto_approve_set") {
         client.setQueryData(qk.settings, data as Settings);
+      }
+      if (UPDATE_COMMANDS.has(name)) {
+        client.setQueryData(qk.updateStatus, data as UpdateStatus);
       }
       await options?.onSuccess?.(data, variables, onMutateResult, context);
       void invalidateFor(client, name);
@@ -293,6 +312,9 @@ export function useApiEvents(): void {
       }),
       listen("settings-changed", (settings) => {
         client.setQueryData(qk.settings, settings);
+      }),
+      listen("update-status", (status) => {
+        client.setQueryData(qk.updateStatus, status);
       }),
     ];
     return () => offs.forEach((off) => off());

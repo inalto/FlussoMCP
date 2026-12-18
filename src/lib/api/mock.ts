@@ -40,6 +40,7 @@ import type {
   TagTargetKind,
   TagWithUsage,
   ToolInfo,
+  UpdateStatus,
 } from "./types";
 import {
   ACC_WORK,
@@ -329,6 +330,8 @@ function resultFor(action: Action): { ok: true; result: JsonValue } | { ok: fals
 
 /** pending -> approved -> executing -> done/failed, with events along the way. */
 async function decideAndExecute(action: Action, decidedBy: Action["decided_by"], note: string | null): Promise<Action> {
+  // Like the engine's approval hold: nothing starts executing while an update installs.
+  if (isUpdateBusy()) fail("conflict", "È in corso l'installazione di un aggiornamento: le approvazioni sono sospese fino al riavvio dell'app.");
   if (action.status !== "pending") fail("conflict", "L'azione non è più in attesa");
   if (action.expires_at && Date.parse(action.expires_at) < Date.now()) fail("conflict", "L'azione è scaduta");
   action.status = "approved";
@@ -978,6 +981,11 @@ const handlers = {
     if (patch.backup_keep != null) s.backup.keep = range(patch.backup_keep, 1, 365, "Backup da conservare");
     if (patch.app_close_to_tray != null) s.app.close_to_tray = patch.app_close_to_tray;
     if (patch.notifications_enabled != null) s.notifications.enabled = patch.notifications_enabled;
+    if (patch.updates_auto_check != null) {
+      // Turning the automatic check on runs one soon, like the app.
+      if (patch.updates_auto_check && !s.updates.auto_check) window.setTimeout(() => void runUpdateCheck("auto"), 2_000);
+      s.updates.auto_check = patch.updates_auto_check;
+    }
     emit("settings-changed", s);
     return clone(s);
   },
@@ -1036,7 +1044,7 @@ const handlers = {
   },
   app_info: () => ({
     name: "FlussoMCP",
-    version: "0.1.0",
+    version: sessionStorage.getItem("flusso.mockUpdated") ?? "0.1.0",
     data_dir: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP",
     db_path: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP\\flusso.db",
     backups_dir: "C:\\Users\\mario\\AppData\\Roaming\\FlussoMCP\\backups",
@@ -1050,6 +1058,35 @@ const handlers = {
     window.setTimeout(() => window.location.reload(), 200);
     return null;
   },
+
+  // ------------------------------------------------------------------ Updates
+  update_status: () => clone(update.status),
+  update_check: async () => {
+    if (update.status.state === "checking" || isUpdateBusy()) return clone(update.status);
+    return clone(await runUpdateCheck("manual"));
+  },
+  update_install: () => {
+    const s = update.status;
+    const version = s.state === "available" ? s.version : s.state === "error" && s.version ? s.version : null;
+    if (s.state === "unsupported") fail("invalid_input", s.reason);
+    if (isUpdateBusy()) return clone(s);
+    if (!version) fail("invalid_input", "Non c'è nessun aggiornamento da installare: controlla di nuovo.");
+    const c = counts();
+    const running = c.executing + c.approved;
+    if (running > 0) fail("conflict", running === 1 ? "Un'azione approvata è ancora in esecuzione: attendi che finisca, poi aggiorna (il riavvio la interromperebbe)." : `${running} azioni approvate sono ancora in esecuzione: attendi che finiscano, poi aggiorna (il riavvio le interromperebbe).`);
+    simulateInstall(version);
+    return clone(update.status);
+  },
+  update_skip_version: () => {
+    const v = updateVersionOf(update.status);
+    if (isUpdateBusy()) fail("invalid_input", "L'aggiornamento è già in corso: non si può più saltare questa versione.");
+    if (!v) fail("invalid_input", "Non c'è nessun aggiornamento da saltare.");
+    state.settings.updates.skipped_version = v;
+    emit("settings-changed", state.settings);
+    setUpdate({ state: "idle" });
+    return clone(update.status);
+  },
+  update_dismiss: () => clone(update.status),
 } satisfies Handlers;
 
 // Compile-time check: every command of the contract has a handler (and nothing else).
@@ -1082,6 +1119,104 @@ export async function mockInvoke<K extends CommandName>(name: K, args: CommandAr
   await sleep(latencyFor(name));
   const handler = handlers[name] as unknown as (a: CommandArgs<K>) => CommandResult<K> | Promise<CommandResult<K>>;
   return clone(await handler(args));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simulated updater. Scenario from the URL, e.g. `?update=unsupported`:
+//   available (default) | none (up to date) | error (install fails half way) |
+//   check-error (manual checks fail) | unsupported (Linux deb install) | unknown-size
+// ---------------------------------------------------------------------------------------------
+
+const MOCK_CURRENT = "0.1.0";
+const MOCK_NEXT = "0.2.0";
+const MOCK_NOTES = `## Novità
+- **Aggiornamenti dall'app**: FlussoMCP ti avvisa quando esce una nuova versione e si aggiorna solo se lo approvi.
+- Il **Flusso** mostra quante azioni sono in attesa prima di riavviare.
+- Nuova voce \`Controlla aggiornamenti\` nella palette comandi.
+
+## Correzioni
+- Il server MCP si ferma in modo pulito prima di installare.
+- Testi più chiari nelle Impostazioni.`;
+
+const updateScenario: string = (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("update")) || "available";
+const update: { status: UpdateStatus; failedOnce: boolean } = { status: { state: "idle" }, failedOnce: false };
+
+function setUpdate(status: UpdateStatus): void {
+  update.status = status;
+  emit("update-status", status);
+}
+
+function isUpdateBusy(): boolean {
+  const s = update.status.state;
+  return s === "downloading" || s === "ready" || s === "installing";
+}
+
+function updateVersionOf(s: UpdateStatus): string | null {
+  return "version" in s ? s.version : null;
+}
+
+async function runUpdateCheck(trigger: "auto" | "manual"): Promise<UpdateStatus> {
+  const previous = update.status;
+  // Like the app: the timer never hides an announced release nor interrupts an install.
+  if (trigger === "auto" && !["idle", "up_to_date", "error"].includes(previous.state)) return previous;
+  if (trigger === "manual") setUpdate({ state: "checking" });
+  await sleep(trigger === "manual" ? 900 : 300);
+  const installed = sessionStorage.getItem("flusso.mockUpdated") === MOCK_NEXT;
+  if (updateScenario === "check-error") {
+    if (trigger === "auto") return previous;
+    setUpdate({ state: "error", message: "Impossibile contattare GitHub per gli aggiornamenti: connessione rifiutata", version: null });
+    return update.status;
+  }
+  if (updateScenario === "none" || installed) {
+    setUpdate({ state: "up_to_date", checked_at: nowIso(), current_version: installed ? MOCK_NEXT : MOCK_CURRENT });
+    return update.status;
+  }
+  if (trigger === "auto" && state.settings.updates.skipped_version === MOCK_NEXT) {
+    setUpdate(previous);
+    return update.status;
+  }
+  const base = { version: MOCK_NEXT, current_version: MOCK_CURRENT, notes: MOCK_NOTES, pub_date: iso(2 * 86_400_000) };
+  setUpdate(
+    updateScenario === "unsupported"
+      ? {
+          state: "unsupported",
+          ...base,
+          reason: "FlussoMCP è installato con un pacchetto deb o rpm, che non si aggiorna da solo: scarica il nuovo pacchetto dalla pagina della release (oppure usa l'AppImage, che si aggiorna dall'app).",
+          release_url: `https://github.com/inalto/FlussoMCP/releases/tag/v${MOCK_NEXT}`,
+        }
+      : { state: "available", ...base },
+  );
+  return update.status;
+}
+
+function simulateInstall(version: string): void {
+  const total = updateScenario === "unknown-size" ? null : 24_318_976;
+  const size = total ?? 24_318_976;
+  let downloaded = 0;
+  setUpdate({ state: "downloading", version, downloaded, total });
+  const tick = window.setInterval(() => {
+    downloaded = Math.min(size, downloaded + Math.round(size / 45 + Math.random() * (size / 60)));
+    if (updateScenario === "error" && !update.failedOnce && downloaded > size * 0.55) {
+      window.clearInterval(tick);
+      update.failedOnce = true;
+      setUpdate({ state: "error", message: "Impossibile contattare GitHub per gli aggiornamenti: connessione interrotta durante il download", version });
+      return;
+    }
+    if (downloaded < size) {
+      setUpdate({ state: "downloading", version, downloaded, total });
+      return;
+    }
+    window.clearInterval(tick);
+    setUpdate({ state: "ready", version });
+    window.setTimeout(() => {
+      setUpdate({ state: "installing", version });
+      window.setTimeout(() => {
+        // The real app relaunches on the new version; the preview reloads as "updated".
+        sessionStorage.setItem("flusso.mockUpdated", version);
+        window.location.reload();
+      }, 2200);
+    }, 900);
+  }, 160);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1119,7 +1254,7 @@ async function arrive(): Promise<void> {
   const key = state.apiKeys.find((k) => k.id === action.api_key_id);
   const keyAuto = key?.scopes.approval === "auto_approve";
   const alwaysAsk = key?.scopes.approval === "always_ask";
-  if (keyAuto || (!alwaysAsk && (isAutoApproveActive() || tool?.approval === "auto"))) {
+  if (!isUpdateBusy() && (keyAuto || (!alwaysAsk && (isAutoApproveActive() || tool?.approval === "auto")))) {
     await decideAndExecute(action, keyAuto ? "key" : "auto", null);
     return;
   }
@@ -1145,4 +1280,8 @@ function sweep(): void {
 if (typeof window !== "undefined") {
   scheduleIncoming();
   window.setInterval(sweep, 5_000);
+  // Like the app: a quiet automatic check shortly after startup.
+  window.setTimeout(() => {
+    if (state.settings.updates.auto_check) void runUpdateCheck("auto");
+  }, 2_500);
 }

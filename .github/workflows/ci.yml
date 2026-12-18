@@ -67,6 +67,9 @@ jobs:
       - name: Frontend unit tests
         run: npm test
 
+      - name: Release latest.json builder self-test
+        run: node scripts/updater-manifest.mjs --self-test
+
       - name: Rust formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

@@ -3,14 +3,20 @@
 //   FLUSSO_CONTRACT_DUMP=target/contract.json cargo test -p flusso-engine --test e2e_real
 //   node scripts/check-contract.mjs target/contract.json
 //
+// The desktop shell writes its own samples (updater states) next to the dump as
+// `<name>.desktop.json`; they are checked too when present.
+//
 // Each sample becomes an object literal annotated with its TypeScript type, so tsc reports
 // missing fields, extra fields (excess property checks) and wrong enum strings.
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
 const dump = process.argv[2] ?? "target/contract.json";
 const samples = JSON.parse(readFileSync(dump, "utf8"));
+const desktopDump = dump.replace(/\.json$/, "") + ".desktop.json";
+if (existsSync(desktopDump)) Object.assign(samples, JSON.parse(readFileSync(desktopDump, "utf8")));
+else console.warn(`note: ${desktopDump} not found (run the whole workspace tests to check the desktop samples)`);
 const root = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const outDir = join(root, "target", "contract-check");
 mkdirSync(outDir, { recursive: true });

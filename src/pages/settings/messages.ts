@@ -20,6 +20,8 @@ const it = {
   secNotificationsDesc: "Per accorgerti subito di cosa è in attesa.",
   secBehavior: "Comportamento",
   secBehaviorDesc: "Come si comporta l'app quando la chiudi.",
+  secUpdates: "Aggiornamenti",
+  secUpdatesDesc: "Nuove versioni da GitHub, installate solo quando lo decidi tu.",
   secConfig: "Configurazione",
   secConfigDesc: "Porta tutto su un altro computer o tieniti una copia.",
   secBackup: "Backup",
@@ -216,7 +218,7 @@ const it = {
   linkRepo: "Codice sorgente",
   linkIssues: "Segnala un problema",
   linkReleases: "Novità e versioni",
-  aboutNote: "FlussoMCP tiene tutto sul tuo computer: nulla viene inviato a servizi esterni.",
+  aboutNote: "FlussoMCP tiene tutto sul tuo computer: nulla viene inviato a servizi esterni. L'unico contatto è con GitHub, per controllare se c'è una nuova versione (si può spegnere in «Aggiornamenti»).",
 };
 
 const en: typeof it = {
@@ -238,6 +240,8 @@ const en: typeof it = {
   secNotificationsDesc: "To notice right away what is waiting.",
   secBehavior: "Behavior",
   secBehaviorDesc: "How the app behaves when you close it.",
+  secUpdates: "Updates",
+  secUpdatesDesc: "New versions from GitHub, installed only when you decide.",
   secConfig: "Configuration",
   secConfigDesc: "Move everything to another computer or keep a copy.",
   secBackup: "Backup",
@@ -426,7 +430,7 @@ const en: typeof it = {
   linkRepo: "Source code",
   linkIssues: "Report a problem",
   linkReleases: "News and releases",
-  aboutNote: "FlussoMCP keeps everything on your computer: nothing is sent to outside services.",
+  aboutNote: "FlussoMCP keeps everything on your computer: nothing is sent to outside services. The only contact is with GitHub, to check for a new version (you can turn it off in “Updates”).",
 };
 
 export const settingsMessages = { it, en } satisfies LocalMessages<keyof typeof it>;

@@ -1,5 +1,6 @@
 //! System tray: icon with an amber dot while actions wait for approval, tooltip with the
-//! count, and a small menu (open, pause / resume, quit).
+//! count, and a small menu (open, pause / resume, quit; "update available" while a new
+//! release waits for the user).
 
 use std::sync::Mutex;
 
@@ -7,11 +8,12 @@ use flusso_core::models::Language;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const MENU_OPEN: &str = "tray-open";
 const MENU_PAUSE: &str = "tray-pause";
 const MENU_QUIT: &str = "tray-quit";
+const MENU_UPDATE: &str = "tray-update";
 
 // Icons embedded per OS (copied from assets/tray). Windows: `light` glyphs are meant for a
 // light taskbar, `dark` for a dark one. macOS: template images recoloured by the system.
@@ -45,6 +47,11 @@ struct View {
 
 pub struct Tray {
     icon: TrayIcon<Wry>,
+    menu: Menu<Wry>,
+    /// "Aggiornamento disponibile…", in the menu only while a release is announced.
+    update: MenuItem<Wry>,
+    /// Version announced by the update entry (`None` = entry not in the menu).
+    update_version: Mutex<Option<String>>,
     open: MenuItem<Wry>,
     pause: MenuItem<Wry>,
     quit: MenuItem<Wry>,
@@ -113,12 +120,25 @@ struct Labels {
     pause: &'static str,
     resume: &'static str,
     quit: &'static str,
+    update: &'static str,
 }
 
 fn labels(lang: Language) -> Labels {
     match lang {
-        Language::It => Labels { open: "Apri FlussoMCP", pause: "Pausa", resume: "Riprendi", quit: "Esci" },
-        Language::En => Labels { open: "Open FlussoMCP", pause: "Pause", resume: "Resume", quit: "Quit" },
+        Language::It => Labels {
+            open: "Apri FlussoMCP",
+            pause: "Pausa",
+            resume: "Riprendi",
+            quit: "Esci",
+            update: "Aggiornamento disponibile…",
+        },
+        Language::En => Labels {
+            open: "Open FlussoMCP",
+            pause: "Pause",
+            resume: "Resume",
+            quit: "Quit",
+            update: "Update available…",
+        },
     }
 }
 
@@ -148,6 +168,14 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// Brings the window forward and asks the UI to show the update dialog.
+pub fn open_update_dialog(app: &AppHandle) {
+    show_main_window(app);
+    if let Err(e) = app.emit(crate::updater::UPDATE_OPEN_EVENT, ()) {
+        tracing::debug!(error = %e, "cannot emit update-open");
+    }
+}
+
 impl Tray {
     pub fn build(app: &AppHandle, pending: u64, paused: bool, language: Language) -> tauri::Result<Self> {
         let view = View { pending, paused, language };
@@ -155,6 +183,7 @@ impl Tray {
         let open = MenuItem::with_id(app, MENU_OPEN, l.open, true, None::<&str>)?;
         let pause = MenuItem::with_id(app, MENU_PAUSE, if paused { l.resume } else { l.pause }, true, None::<&str>)?;
         let quit = MenuItem::with_id(app, MENU_QUIT, l.quit, true, None::<&str>)?;
+        let update = MenuItem::with_id(app, MENU_UPDATE, l.update, true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
         let menu = Menu::with_items(app, &[&open, &pause, &sep, &quit])?;
 
@@ -166,6 +195,7 @@ impl Tray {
                 MENU_OPEN => show_main_window(app),
                 MENU_PAUSE => crate::toggle_pause(app),
                 MENU_QUIT => crate::quit(app),
+                MENU_UPDATE => open_update_dialog(app),
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {
@@ -179,7 +209,17 @@ impl Tray {
             builder = if cfg!(target_os = "macos") { builder.icon_templated(img) } else { builder.icon(img) };
         }
         let icon = builder.build(app)?;
-        Ok(Self { icon, open, pause, quit, view: Mutex::new(view), bar_light: Mutex::new(bar_light_now(app)) })
+        Ok(Self {
+            icon,
+            menu,
+            update,
+            update_version: Mutex::new(None),
+            open,
+            pause,
+            quit,
+            view: Mutex::new(view),
+            bar_light: Mutex::new(bar_light_now(app)),
+        })
     }
 
     fn update(&self, f: impl FnOnce(&mut View)) {
@@ -223,6 +263,7 @@ impl Tray {
             let _ = self.open.set_text(l.open);
             let _ = self.quit.set_text(l.quit);
             let _ = self.pause.set_text(if after.paused { l.resume } else { l.pause });
+            let _ = self.update.set_text(l.update);
         }
     }
 
@@ -236,6 +277,23 @@ impl Tray {
 
     pub fn set_language(&self, language: Language) {
         self.update(|v| v.language = language);
+    }
+
+    /// Shows the "update available" entry at the top of the menu (`None` removes it).
+    pub fn set_update(&self, version: Option<String>) {
+        let mut current = self.update_version.lock().unwrap_or_else(|p| p.into_inner());
+        if *current == version {
+            return;
+        }
+        let r = match (current.is_some(), version.is_some()) {
+            (false, true) => self.menu.insert(&self.update, 0),
+            (true, false) => self.menu.remove(&self.update),
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            tracing::debug!(error = %e, "cannot update the tray menu");
+        }
+        *current = version;
     }
 
     /// Re-picks the icon variant (the system theme may have changed).

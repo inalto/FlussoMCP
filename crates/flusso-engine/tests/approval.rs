@@ -187,6 +187,37 @@ async fn key_auto_approve_runs_immediately() {
     assert!(a.expires_at.is_none());
 }
 
+/// While an update installs, nothing may start executing: the user's approvals are refused
+/// and automatic approvals wait in the queue (they survive the restart).
+#[tokio::test]
+async fn approval_hold_refuses_approvals_and_queues_automatic_ones() {
+    let h = harness();
+    h.set_wait(0);
+    let (key, _) = h.key("Claude", exec_scopes());
+    let (bot, _) = h.key("Bot", ApiKeyScopes { approval: KeyApproval::AutoApprove, ..exec_scopes() });
+    let r = call(&h, &key, "files_write", write_args(&h, "manual.txt", "x")).await;
+    let pending_id = r.structured["action_id"].as_str().unwrap().to_owned();
+
+    h.engine.hold_approvals(true);
+    assert!(h.engine.approvals_held());
+    let err = h.engine.approve(&pending_id, None).await.unwrap_err();
+    assert!(err.to_string().contains(flusso_engine::APPROVALS_HELD), "{err}");
+    assert_eq!(h.store.get_action(&pending_id).unwrap().status, ActionStatus::Pending, "still waiting");
+
+    let r = call(&h, &bot, "files_write", write_args(&h, "auto.txt", "x")).await;
+    assert_eq!(status(&r), "pending", "an auto-approve key waits while the hold is on");
+    let auto_id = r.structured["action_id"].as_str().unwrap().to_owned();
+    let a = h.store.get_action(&auto_id).unwrap();
+    assert_eq!(a.decided_by, None);
+    assert!(a.expires_at.is_some());
+    assert!(h.storage.get(&h.docs, "auto.txt").is_none(), "nothing ran");
+
+    h.engine.hold_approvals(false);
+    assert_eq!(h.engine.approve(&pending_id, None).await.unwrap().status, ActionStatus::Done);
+    let r = call(&h, &bot, "files_write", write_args(&h, "auto2.txt", "x")).await;
+    assert_eq!(status(&r), "done", "{}", r.text);
+}
+
 #[tokio::test]
 async fn always_ask_beats_global_auto_tool_auto_and_rules() {
     let h = harness();

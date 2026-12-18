@@ -35,6 +35,8 @@ tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
 tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+tauri-plugin-updater = "2.14.1"
+semver = "1"
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", features = [] }

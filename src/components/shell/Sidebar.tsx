@@ -1,8 +1,9 @@
-import { Monitor, Moon, PanelLeftClose, PanelLeftOpen, Pause, Play, Search, Sun } from "lucide-react";
+import { ArrowUpCircle, Monitor, Moon, PanelLeftClose, PanelLeftOpen, Pause, Play, Search, Sun } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useT } from "@/i18n";
 import { navigate, useRoute } from "@/lib/router";
-import { useActionCounts, useServerStatus } from "@/lib/api/hooks";
+import { useActionCounts, useServerStatus, useUpdateStatus } from "@/lib/api/hooks";
+import { isInstalling, offeredVersion, progressFraction, progressPercent, showsAffordance } from "@/lib/updates";
 import { useServerPause, useThemeControl } from "@/lib/controls";
 import { setUi } from "@/lib/ui-store";
 import { isMac } from "@/lib/hooks";
@@ -123,6 +124,7 @@ export function Sidebar({ collapsed, onToggleCollapsed }: { collapsed: boolean; 
       {/* Footer: settings, server, theme */}
       <div className={cn("flex shrink-0 flex-col gap-2 border-t border-border py-3", collapsed ? "items-center" : "px-3")}>
         {item(SETTINGS_ITEM)}
+        <UpdateAffordance collapsed={collapsed} />
         <ServerControl collapsed={collapsed} />
         <div className={cn("flex items-center gap-1", collapsed ? "flex-col" : "justify-between pt-0.5")}>
           <ThemeButton collapsed={collapsed} />
@@ -205,5 +207,62 @@ function ServerControl({ collapsed }: { collapsed: boolean }) {
         disabled={state === "error" || state === "stopped"}
       />
     </div>
+  );
+}
+
+/** "Aggiornamento disponibile · vX.Y.Z": quiet but always visible while a release waits. */
+function UpdateAffordance({ collapsed }: { collapsed: boolean }) {
+  const { t } = useT();
+  const { data: status } = useUpdateStatus();
+  if (!showsAffordance(status)) return null;
+  const version = offeredVersion(status) ?? "";
+  const busy = isInstalling(status);
+  const fraction = status?.state === "downloading" ? progressFraction(status.downloaded, status.total) : busy ? 1 : null;
+  const percent = status?.state === "downloading" ? progressPercent(status.downloaded, status.total) : null;
+  const title = busy ? t("update.downloadingShort", { percent: percent ?? "…" }) : t("update.available");
+  const open = () => setUi({ updateOpen: true });
+
+  if (collapsed) {
+    return (
+      <Tooltip content={busy ? title : t("update.availableShort", { version })} side="right">
+        <button
+          type="button"
+          onClick={open}
+          aria-label={t("update.availableAria", { version })}
+          className="relative flex size-9 items-center justify-center rounded-md text-primary hover:bg-primary-soft"
+        >
+          <ArrowUpCircle className="size-[18px]" />
+          <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-primary ring-2 ring-sidebar" aria-hidden />
+        </button>
+      </Tooltip>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={open}
+      aria-label={t("update.availableAria", { version })}
+      className={cn(
+        "group flex w-full animate-fade-in items-center gap-2 rounded-lg border border-primary/30 bg-primary-soft py-2 pr-1.5 pl-2.5 text-left",
+        "transition-colors duration-(--duration-fast) hover:border-primary/55",
+        "focus-visible:ring-3 focus-visible:ring-primary/30 focus-visible:outline-none",
+      )}
+    >
+      <ArrowUpCircle className="size-4 shrink-0 text-primary" />
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="block truncate text-sm font-medium text-primary-soft-fg">{title}</span>
+        {busy ? (
+          <span className="mt-1 block h-1 overflow-hidden rounded-full bg-primary/15">
+            <span
+              className={cn("block h-full rounded-full bg-primary transition-[width] duration-200", fraction === null && "w-1/3 animate-shimmer")}
+              style={fraction === null ? undefined : { width: `${fraction * 100}%` }}
+            />
+          </span>
+        ) : (
+          <span className="block truncate font-mono text-2xs text-primary-soft-fg/75">v{version}</span>
+        )}
+      </span>
+    </button>
   );
 }

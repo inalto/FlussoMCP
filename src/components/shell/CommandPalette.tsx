@@ -1,10 +1,11 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
-import { CheckCheck, Keyboard, Languages, Monitor, Moon, Pause, Play, Plus, Sun, Timer, TimerOff, Zap } from "lucide-react";
+import { ArrowUpCircle, CheckCheck, Keyboard, Languages, Monitor, Moon, Pause, Play, Plus, Sun, Timer, TimerOff, Zap } from "lucide-react";
 import { useT } from "@/i18n";
 import { navigate } from "@/lib/router";
 import { setUi, useUi } from "@/lib/ui-store";
-import { useApproveNext, useAutoApprove, useServerPause, useThemeControl } from "@/lib/controls";
+import { useApproveNext, useAutoApprove, useServerPause, useThemeControl, useUpdater } from "@/lib/controls";
+import { isInstalling, offeredVersion, paletteOpensDialog } from "@/lib/updates";
 import { useActionCounts, useSettings, useUpdateSettings } from "@/lib/api/hooks";
 import { ConfirmDialog, KbdCombo } from "@/components/ui";
 import { ALL_NAV_ITEMS } from "./nav";
@@ -20,6 +21,14 @@ export function CommandPalette() {
   const { data: counts } = useActionCounts();
   const { data: settings } = useSettings();
   const updateSettings = useUpdateSettings();
+  const updater = useUpdater();
+  const offered = paletteOpensDialog(updater.status) ? offeredVersion(updater.status) : null;
+  // While an update installs the palette stays closed: its queue commands would race the
+  // restart, and it must not cover the progress dialog that cannot be dismissed.
+  const locked = isInstalling(updater.status);
+  useEffect(() => {
+    if (locked && open) setUi({ paletteOpen: false });
+  }, [locked, open]);
   // "Forever" needs the same explicit confirmation as in the queue header.
   const [confirmForever, setConfirmForever] = useState(false);
 
@@ -31,7 +40,7 @@ export function CommandPalette() {
   return (
     <>
       <Command.Dialog
-        open={open}
+        open={open && !locked}
         onOpenChange={(v) => setUi({ paletteOpen: v })}
         label={t("palette.label")}
         loop
@@ -99,6 +108,14 @@ export function CommandPalette() {
 
           <Command.Group heading={t("palette.group.help")}>
             <PaletteItem icon={<Keyboard />} label={t("shortcuts.title")} shortcut="?" onSelect={run(() => setUi({ shortcutsOpen: true }))} />
+            <PaletteItem
+              icon={<ArrowUpCircle />}
+              label={t("update.check")}
+              hint={offered ? t("update.paletteHint", { version: offered }) : undefined}
+              keywords={["aggiornamento", "update", "versione", "version", "release"]}
+              disabled={updater.checking}
+              onSelect={run(() => (offered ? setUi({ updateOpen: true }) : void updater.check({ report: true })))}
+            />
           </Command.Group>
         </Command.List>
         <div className="flex items-center gap-3 border-t border-border bg-surface-2 px-4 py-2 text-xs text-fg-subtle">

@@ -20,6 +20,7 @@ pub mod queue;
 pub mod settings;
 pub mod tags;
 pub mod tools;
+pub mod updates;
 
 macro_rules! app_commands {
     ($($module:ident :: $name:ident),* $(,)?) => {
@@ -119,6 +120,12 @@ app_commands![
     settings::app_info,
     settings::open_data_dir,
     settings::app_restart,
+    // Updates
+    updates::update_status,
+    updates::update_check,
+    updates::update_install,
+    updates::update_skip_version,
+    updates::update_dismiss,
 ];
 
 /// Trims an optional note; empty becomes `None`.

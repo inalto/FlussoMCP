@@ -1,7 +1,23 @@
 name: Release
 
-# Push a tag like v0.1.0 to build installers for Windows, Linux and macOS
-# and attach them to a GitHub Release.
+# Push a tag like v0.1.0 to build installers for Windows, Linux and macOS, sign the in-app
+# update packages and publish them on a GitHub Release.
+#
+# Flow (no job ever races on latest.json):
+#   1. release  - creates (or reuses) a DRAFT release for the tag;
+#   2. bundle   - four parallel builds upload installers, update packages and their .sig files
+#                 to that draft (tauri-action's own latest.json upload is off);
+#   3. publish  - assembles latest.json from the .sig assets, checks that every platform is
+#                 there with a package signed for the tag's version, verifies each package
+#                 against the pubkey in tauri.conf.json (what the app will check), uploads it
+#                 and only then publishes the release. Until then
+#                 releases/latest/download/latest.json keeps pointing at the previous release.
+#
+# The tag must be v + the version in package.json and Cargo.toml (the CLI signs that version
+# into every update package; the app refuses a package signed for another version).
+#
+# Secrets: TAURI_SIGNING_PRIVATE_KEY (minisign private key matching the pubkey in
+# src-tauri/tauri.conf.json) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (its password, if any).
 on:
   push:
     tags: ["v*"]
@@ -10,9 +26,82 @@ on:
 permissions:
   contents: write
 
+# One release at a time across all tags: two runs publishing at once could leave "latest"
+# (and so releases/latest/download/latest.json) on the older version. The publish step also
+# refuses to mark an older tag as latest.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  release:
+    name: Draft release
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+      tag: ${{ steps.draft.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Signing key present
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY missing: update packages cannot be signed."
+            exit 1
+          fi
+
+      - name: Tag matches the app version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          APP="$(node -p "require('./package.json').version")"
+          CARGO="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$APP" != "$CARGO" ]; then
+            echo "::error::package.json ($APP) and Cargo.toml ($CARGO) have different versions."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$APP" ]; then
+            echo "::error::Tag $REF_NAME does not match the app version v$APP: bump package.json and Cargo.toml, then tag again."
+            exit 1
+          fi
+
+      - name: Create or reuse the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then TAG="$REF_NAME"; else TAG="v$(node -p "require('./package.json').version")"; fi
+          ID=$(gh api "repos/$REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+          if [ -n "$ID" ]; then
+            echo "Reusing release $ID for $TAG"
+          else
+            ID=$(gh api "repos/$REPO/releases" -X POST \
+              -f tag_name="$TAG" -f target_commitish="$SHA" -f name="FlussoMCP $TAG" -F draft=true \
+              -f body="$(cat <<'EOF'
+          Installer per Windows, Linux e macOS (Apple Silicon e Intel).
+
+          L'app avvisa quando esce una nuova versione e si aggiorna da sola solo dopo la tua approvazione (Windows, macOS e AppImage su Linux; con i pacchetti deb/rpm si scarica il nuovo pacchetto da qui). I pacchetti di aggiornamento sono firmati e l'app ne verifica la firma prima di installarli.
+
+          Gli installer non sono firmati con un certificato di sviluppatore: al primo avvio Windows (SmartScreen) e macOS (Gatekeeper) chiedono conferma.
+          Su macOS, se l'app risulta "danneggiata": `xattr -cr /Applications/FlussoMCP.app`.
+          EOF
+          )" --jq .id)
+            echo "Created draft release $ID for $TAG"
+          fi
+          echo "release_id=$ID" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
   bundle:
     name: ${{ matrix.name }}
+    needs: release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -79,18 +168,37 @@ jobs:
           cp "target/${{ matrix.target }}/release/flusso-bridge$EXT" \
              "src-tauri/binaries/flusso-bridge-${{ matrix.target }}$EXT"
 
-      - name: Build installers and publish to the release
+      # tauri.release.conf.json turns on createUpdaterArtifacts: the CLI signs the update
+      # packages with the key below and writes the .sig files next to them.
+      - name: Build installers and upload them to the draft release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}
-          releaseName: FlussoMCP v__VERSION__
-          releaseBody: |
-            Installer per Windows, Linux e macOS (Apple Silicon e Intel).
-
-            Gli installer non sono firmati: al primo avvio Windows (SmartScreen) e macOS (Gatekeeper) chiedono conferma.
-            Su macOS, se l'app risulta "danneggiata": `xattr -cr /Applications/FlussoMCP.app`.
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.release.outputs.release_id }}
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
+          updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+
+  publish:
+    name: latest.json and publish
+    needs: [release, bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Assemble latest.json, upload it and publish the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/updater-manifest.mjs --self-test
+          node scripts/updater-manifest.mjs --repo "${{ github.repository }}" --release-id "${{ needs.release.outputs.release_id }}" --publish

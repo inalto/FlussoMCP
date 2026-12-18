@@ -41,6 +41,45 @@ L'auto-approvazione si può attivare in modo mirato, per un tempo limitato.
   giornaliero con rotazione e ripristino. Nell'esportazione i segreti sono esclusi, salvo passphrase.
 - **Interfaccia**: italiano e inglese, tema chiaro e scuro seguendo il sistema, palette comandi `Ctrl/Cmd+K`,
   icona nella tray con segnalazione delle azioni in attesa, chiusura della finestra che lascia l'app nella tray.
+- **Aggiornamenti approvati da te**: l'app avvisa quando su GitHub c'è una nuova release e si aggiorna solo quando
+  premi «Aggiorna e riavvia» (vedi [Aggiornamenti](#aggiornamenti)).
+
+## Aggiornamenti
+
+- **Controllo**: qualche secondo dopo l'avvio e poi ogni 6 ore l'app scarica
+  `https://github.com/inalto/FlussoMCP/releases/latest/download/latest.json` (unico contatto con l'esterno; si spegne
+  in Impostazioni › Aggiornamenti, dove c'è anche «Controlla ora»). Il controllo automatico non installa mai nulla,
+  non mostra errori (finiscono nel log) e non ripropone una versione che hai saltato. Le build di sviluppo non
+  controllano da sole.
+- **Avviso**: nella barra laterale compare «Aggiornamento disponibile · vX.Y.Z»; la prima volta si apre anche la
+  finestra con versione, data e note della release. Se l'app è nascosta arriva una notifica (se le notifiche sono
+  attive) e la voce «Aggiornamento disponibile…» nel menu della tray. Puoi scegliere «Aggiorna e riavvia», «Più
+  tardi» o «Salta questa versione».
+- **Installazione**: il pacchetto viene scaricato con una barra di avanzamento, l'app ne **verifica la firma**, ferma
+  il server MCP, installa e si riapre. Non parte se un'azione approvata è ancora in esecuzione e, da quando premi
+  «Aggiorna e riavvia», nessuna azione viene approvata (nemmeno in automatico) fino al riavvio; le azioni in attesa
+  restano in coda e le ritrovi dopo il riavvio. Su Windows un client IA che usa il bridge stdio può restare aperto.
+- **Piattaforme**: aggiornamento dall'app su Windows (installer NSIS, modalità passiva; anche MSI), macOS
+  (`.app.tar.gz`) e Linux **AppImage**. Con i pacchetti deb/rpm l'app avvisa e apre la pagina della release, da cui
+  scaricare il nuovo pacchetto.
+- **Firma**: i pacchetti di aggiornamento sono firmati con una chiave minisign. La chiave pubblica è in
+  `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`); quella privata **non è nel repository**: sta nel secret
+  GitHub `TAURI_SIGNING_PRIVATE_KEY` (con la sua password in `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) e la usa solo il
+  workflow di release. La firma lega anche il numero di versione (`requireSignedVersion`), così una risposta
+  manipolata non può far installare una release vecchia. Attenzione: l'app e gli installer **non** sono firmati con
+  un certificato di sviluppatore (Authenticode / Apple Developer ID), quindi Windows SmartScreen e macOS Gatekeeper
+  chiedono conferma alla prima installazione.
+- **Release**: il workflow `.github/workflows/release.yml` crea una release in bozza, compila in parallelo i quattro
+  pacchetti (Windows x64, Linux x64, macOS Apple Silicon e Intel) caricando installer, pacchetti di aggiornamento e
+  file `.sig`, poi un ultimo job costruisce `latest.json` dalle firme (`scripts/updater-manifest.mjs`), controlla che
+  ci siano tutte le piattaforme con un pacchetto firmato per la versione del tag, verifica ogni pacchetto con la
+  chiave pubblica dell'app e solo allora pubblica la release (una release più vecchia non diventa mai «latest»). Il
+  tag deve essere `v` + la versione di `package.json` e `Cargo.toml`, altrimenti il workflow si ferma subito. Le note
+  mostrate nell'app sono il messaggio del tag annotato (`git tag -a v0.2.0 -m "…"`) oppure, se manca, le note che
+  GitHub genera dalle modifiche; il testo della pagina della release (istruzioni di installazione) non finisce
+  nell'app. Le build locali (`npm run tauri build`) non creano
+  pacchetti di aggiornamento e non richiedono la chiave privata: `createUpdaterArtifacts` è attivo solo in
+  `src-tauri/tauri.release.conf.json`.
 
 ## Come si connette un client MCP
 
@@ -124,8 +163,8 @@ npm run check:i18n         # stesse chiavi in italiano e inglese, in tutti i diz
 cargo clippy --workspace --all-targets
 cargo test --workspace     # store, segreti, export/import, motore di approvazione, server MCP, ponte
 
-# JSON reale del backend confrontato con src/lib/api/types.ts
-FLUSSO_CONTRACT_DUMP=target/contract.json cargo test -p flusso-engine --test e2e_real
+# JSON reale del backend (anche gli stati dell'aggiornamento) confrontato con src/lib/api/types.ts
+FLUSSO_CONTRACT_DUMP=target/contract.json cargo test --workspace
 npm run check:contract
 
 # server MCP senza interfaccia (dati e cartella temporanei, stampa URL e chiave di prova)
@@ -145,7 +184,9 @@ su dati usa e getta.
 I test automatici coprono lo store e le migrazioni, i segreti, export/import, il motore di approvazione, il server MCP
 su database e cartelle temporanee, la sicurezza dei percorsi e il ponte `flusso-bridge` contro un server HTTP di
 prova. L'integrazione con IMAP/SMTP, Nextcloud e Google Drive è coperta da test unitari sulla logica (parsing,
-costruzione dei messaggi, percorsi) ma **non ancora verificata contro server reali**. La compilazione è prevista su
+costruzione dei messaggi, percorsi) ma **non ancora verificata contro server reali**. Dell'aggiornamento automatico sono
+testate la logica (stati, versione saltata, confronto delle versioni, rilevamento di deb/rpm) e l'interfaccia sul mock;
+un'installazione vera si verifica solo con una release pubblicata. La compilazione è prevista su
 Windows, Linux e macOS in CI.
 
 ## Struttura del repository

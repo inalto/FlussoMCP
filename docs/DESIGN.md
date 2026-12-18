@@ -44,7 +44,7 @@ Dipendenze tra crate: `mail`, `files`, `engine`, `bridge` dipendono **solo** da 
 
 Id: stringhe UUID v7 (ordinabili). Date: testo RFC 3339 UTC. JSON: colonne TEXT.
 
-- `settings(key PK, value JSON)` — `server.port` (7411), `server.bind_lan` (false), `server.paused` (false), `approval.wait_seconds` (30, max 45: the engine never holds a call longer than that), `approval.expire_hours` (24), `approval.auto_all_until` (null | RFC3339 | `"forever"`), `ui.theme` (`system|light|dark`), `ui.language` (`it|en`), `backup.auto` (true), `backup.keep` (7), `app.close_to_tray` (true), `notifications.enabled` (true).
+- `settings(key PK, value JSON)` — `server.port` (7411), `server.bind_lan` (false), `server.paused` (false), `approval.wait_seconds` (30, max 45: the engine never holds a call longer than that), `approval.expire_hours` (24), `approval.auto_all_until` (null | RFC3339 | `"forever"`), `ui.theme` (`system|light|dark`), `ui.language` (`it|en`), `backup.auto` (true), `backup.keep` (7), `app.close_to_tray` (true), `notifications.enabled` (true), `updates.auto_check` (true), `updates.skipped_version` (null | versione).
 - `tags(id, name UNIQUE, color, description, builtin)` — predefiniti: `email`, `file`, `sistema`.
 - `taggings(tag_id, target_kind, target_id, PK tutte e tre)` — `target_kind` ∈ `tool | mail_account | folder | guideline`. Per i tool `target_id` è il nome del tool.
 - `mail_accounts(id, name, email, display_name, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, secret_ref, signature, can_send, enabled, last_check_at, last_check_ok, last_check_error, created_at, updated_at)` — security ∈ `tls | starttls | none`.
@@ -160,6 +160,19 @@ Navigazione laterale:
 Trasversali: palette comandi `Ctrl/Cmd+K`, scorciatoie elencate con `?`, toast con annulla dove ha senso, conferma per le azioni distruttive, focus visibile, contrasto AA, `prefers-reduced-motion` rispettato. Tray con pallino ambra quando ci sono azioni in attesa, menu (Apri, Pausa, Esci); chiudere la finestra lascia l'app nella tray.
 
 Il frontend parla col backend solo tramite `src/lib/api/` (comandi tipizzati + eventi `queue-changed`, `activity-added`, `server-status`, `settings-changed`). Fuori da Tauri (browser, `npm run dev`) lo stesso modulo usa un **mock in memoria** con dati realistici, così l'interfaccia si può sviluppare e verificare senza il backend.
+
+## 9.1 Aggiornamenti dell'app
+
+Il controllo, il download e la verifica della firma avvengono nel backend (`src-tauri/src/updater.rs`, plugin ufficiale `tauri-plugin-updater`), mai nel webview: la CSP non cambia e il webview non ha permessi sull'updater. Endpoint: `latest.json` dell'ultima release GitHub; pacchetti firmati minisign (chiave pubblica in `tauri.conf.json`, privata solo nel secret `TAURI_SIGNING_PRIVATE_KEY`), versione legata alla firma.
+
+- Stati: `idle | checking | available | downloading | ready | installing | up_to_date | error | unsupported`, evento `update-status` a ogni cambio; `update-open` chiede alla UI di mostrare il dialogo (voce della tray).
+- Controllo automatico (solo build di release, se `updates.auto_check`): dopo pochi secondi dall'avvio e ogni 6 ore. Non installa mai; i suoi errori sono solo nel log; non annuncia `updates.skipped_version`. Il controllo manuale ignora la versione saltata e mostra gli errori.
+- Nuova versione con finestra nascosta o non in primo piano: una notifica per versione (se `notifications.enabled`) e la voce «Aggiornamento disponibile…» nella tray.
+- `update_install` solo da `available` (o da un errore di installazione): rifiuta se ci sono azioni `approved`/`executing` (il riavvio le interromperebbe). Da quel momento il motore tiene **sospese le approvazioni** (`Engine::hold_approvals`): l'utente non può approvare e niente viene approvato in automatico (chiave, politica dello strumento, auto-approva, regole: la chiamata resta `pending`). Poi scarica con avanzamento (nessun limite di tempo totale, solo connessione 20 s e stallo 60 s), verifica la firma, ferma il server MCP, aspetta (al massimo 30 s) che le azioni già approvate finiscano, installa e riavvia; se qualcosa va storto la sospensione cade e il server riparte. Le azioni `pending` restano nel database. Durante l'installazione «Esci», la chiusura della finestra, la palette e l'uscita da sistema (Cmd+Q su macOS) non interrompono.
+- Un controllo manuale arrivato durante quello automatico lo aspetta e poi controlla davvero; dopo un'installazione fallita il controllo automatico continua (una release più nuova sostituisce l'errore); accendere `updates.auto_check` fa partire un controllo subito.
+- Windows: un client IA stdio tiene aperto `flusso-bridge.exe`; l'installer NSIS (hook in `src-tauri/windows/installer-hooks.nsh`) lo rinomina prima di copiare quello nuovo, che altrimenti non si potrebbe sovrascrivere.
+- Linux non AppImage (variabile `APPIMAGE` assente) e build di sviluppo: stato `unsupported` con la pagina della release.
+- UI: «Aggiornamento disponibile · vX.Y.Z» nel piede della barra laterale, dialogo (aperto da solo una volta per versione e mai sopra un altro dialogo), sezione Impostazioni › Aggiornamenti, voce di palette «Controlla aggiornamenti».
 
 ## 10. Verifica
 

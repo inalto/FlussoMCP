@@ -27,7 +27,7 @@ text-3xl` (base 13.5px). Motion: `animate-fade-in`, `animate-pop-in`, `animate-s
 | `TagList` | `ids`, `tags`, `max`, `size` | resolves ids to chips, "+N" overflow |
 | `TagPicker` | `value: string[]`, `onChange`, `allowCreate`, `showSelection`, `placeholder` | reads tags itself; creates tags inline; `TAG_COLORS` palette exported |
 | `Tooltip` | `content`, `shortcut` ("mod+k"), `side`, `align` | wrap a single focusable child |
-| `Dialog` | `open`, `onOpenChange`, `title`, `description`, `icon`, `size` sm·md·lg·xl, `footer`, `footerStart`, `flush`, `dismissOnOutside` | focuses the first field of the body |
+| `Dialog` | `open`, `onOpenChange`, `title`, `description`, `icon`, `size` sm·md·lg·xl, `footer`, `footerStart`, `flush`, `dismissOnOutside`, `closable`, `initialFocus` field·dialog | focuses the first field of the body (`initialFocus="dialog"`: the dialog itself, for dialogs that open on their own); `closable={false}` hides ✕ and ignores Esc/outside clicks |
 | `ConfirmDialog` | `open`, `onOpenChange`, `title`, `description`, `confirmLabel`, `destructive` (default true), `onConfirm` (may return a promise; stays open while running, stays open on throw) | AlertDialog, focus starts on Cancel |
 | `Sheet` | `open`, `onOpenChange`, `title`, `description`, `footer`, `width` | right drawer |
 | `DropdownMenu`, `DropdownMenuTrigger`, `DropdownMenuContent` (`align`, `side`), `DropdownMenuItem` (`icon`, `shortcut`, `destructive`, `description`, `onSelect`), `DropdownMenuCheckboxItem`, `DropdownMenuLabel`, `DropdownMenuSeparator`, `DropdownMenuSub` | | Radix |

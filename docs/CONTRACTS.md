@@ -240,7 +240,7 @@ Credentials: `mail_account_create/update` with `password` -> `vault.put(mail_sec
 | `actions_list` | `{filter: ActionFilter}` | `Page<Action>` |
 | `action_get` | `{id}` | `Action` |
 | `action_counts` | `{}` | `ActionCounts` |
-| `action_approve` | `{id, note?}` | `Action` (after execution) |
+| `action_approve` | `{id, note?}` | `Action` (after execution; `conflict` while an update is being installed) |
 | `action_reject` | `{id, note?}` | `Action` |
 | `action_preview_args` | `{id, args}` | `ActionDraftPreview` |
 | `action_edit_approve` | `{id, args, note?}` | `Action` |
@@ -313,10 +313,22 @@ Credentials: `mail_account_create/update` with `password` -> `vault.put(mail_sec
 | `app_info` | `{}` | `AppInfo` |
 | `open_data_dir` | `{}` | `null` |
 | `app_restart` | `{}` | `null` |
+| `update_status` | `{}` | `UpdateStatus` |
+| `update_check` | `{}` | `UpdateStatus` (manual: ignores the skipped version, reports errors) |
+| `update_install` | `{}` | `UpdateStatus` (starts download + signature check + install + relaunch; `conflict` while actions are executing; from then on approvals are held until the restart or a failure, and the UI follows `update-status` only, not this reply) |
+| `update_skip_version` | `{}` | `UpdateStatus` (stores `updates.skipped_version`, state `idle`) |
+| `update_dismiss` | `{}` | `UpdateStatus` ("later": no more reminders for this version in this run) |
 
 Events (`AppEvents` in `commands.ts`): `queue-changed` -> `ActionCounts`,
 `activity-added` -> `ActivityEntry`, `server-status` -> `ServerStatus`,
-`settings-changed` -> `Settings`.
+`settings-changed` -> `Settings`, `update-status` -> `UpdateStatus`, `update-open` -> `null`
+(show the update dialog: tray entry).
+
+`UpdateStatus` is defined by the shell (`src-tauri/src/updater.rs`, DESIGN 9.1), JSON tagged by
+`state`; `src-tauri/tests/update_contract.rs` writes its samples to `<dump>.desktop.json`, which
+`scripts/check-contract.mjs` checks together with the core dump. Settings gained
+`updates: { auto_check, skipped_version }` (`#[serde(default)]`, so older exports still import)
+and `SettingsPatch.updates_auto_check`; `Store::set_skipped_update_version`.
 
 ## 6. Frontend
 - Talk to the backend only through `src/lib/api/` using the `Commands` / `AppEvents` types

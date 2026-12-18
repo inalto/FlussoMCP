@@ -33,6 +33,13 @@ export interface DialogProps {
   className?: string;
   /** Prevent closing when clicking outside (forms with unsaved input). */
   dismissOnOutside?: boolean;
+  /** `false` hides the close button and ignores Escape / outside clicks (work that must not
+   *  be interrupted, e.g. an update being installed). Default true. */
+  closable?: boolean;
+  /** Where focus starts: `"field"` (default) = the first field of the body, else Radix's
+   *  default (the first button); `"dialog"` = the dialog itself, so a stray key press (Space /
+   *  Enter) of a dialog that opened by itself activates nothing. */
+  initialFocus?: "field" | "dialog";
 }
 
 /** Modal dialog with title, scrollable body and footer. */
@@ -49,15 +56,25 @@ export function Dialog({
   flush,
   className,
   dismissOnOutside = true,
+  closable = true,
+  initialFocus = "field",
 }: DialogProps) {
   const { t } = useT();
   const bodyRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   return (
     <D.Root open={open} onOpenChange={onOpenChange}>
       <D.Portal>
         <D.Overlay className={overlayClass} />
         <D.Content
+          ref={contentRef}
+          tabIndex={-1}
           onOpenAutoFocus={(e) => {
+            if (initialFocus === "dialog") {
+              e.preventDefault();
+              contentRef.current?.focus();
+              return;
+            }
             // Start in the first field of the body rather than on the close button.
             const target = bodyRef.current?.querySelector<HTMLElement>("[autofocus], input:not([type=hidden]), textarea, select");
             if (target) {
@@ -65,10 +82,12 @@ export function Dialog({
               target.focus();
             }
           }}
-          onPointerDownOutside={dismissOnOutside ? undefined : (e) => e.preventDefault()}
+          onPointerDownOutside={dismissOnOutside && closable ? undefined : (e) => e.preventDefault()}
+          onInteractOutside={closable ? undefined : (e) => e.preventDefault()}
+          onEscapeKeyDown={closable ? undefined : (e) => e.preventDefault()}
           className={cn(
             "fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100vh-48px)] -translate-x-1/2 -translate-y-1/2 flex-col",
-            "rounded-xl border border-border bg-surface shadow-lg data-[state=open]:animate-pop-in data-[state=closed]:animate-pop-out",
+            "rounded-xl border border-border bg-surface shadow-lg data-[state=open]:animate-pop-in data-[state=closed]:animate-pop-out focus:outline-none",
             sizes[size],
             className,
           )}
@@ -79,15 +98,17 @@ export function Dialog({
               <D.Title className="font-display text-lg font-bold text-fg">{title}</D.Title>
               {description ? <D.Description className="mt-0.5 text-sm text-fg-subtle">{description}</D.Description> : <D.Description className="sr-only">{typeof title === "string" ? title : ""}</D.Description>}
             </div>
-            <D.Close asChild>
-              <button
-                type="button"
-                aria-label={t("common.close")}
-                className="-mr-1.5 flex size-7 items-center justify-center rounded-md text-fg-subtle hover:bg-surface-hover hover:text-fg"
-              >
-                <X className="size-4" />
-              </button>
-            </D.Close>
+            {closable ? (
+              <D.Close asChild>
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  className="-mr-1.5 flex size-7 items-center justify-center rounded-md text-fg-subtle hover:bg-surface-hover hover:text-fg"
+                >
+                  <X className="size-4" />
+                </button>
+              </D.Close>
+            ) : null}
           </div>
           <div ref={bodyRef} className={cn("min-h-0 flex-1 overflow-y-auto", !flush && "px-5 py-4")}>{children}</div>
           {footer || footerStart ? (

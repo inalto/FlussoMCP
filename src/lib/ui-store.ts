@@ -4,9 +4,11 @@ import { useSyncExternalStore } from "react";
 interface UiState {
   paletteOpen: boolean;
   shortcutsOpen: boolean;
+  /** The update dialog (opened by the sidebar affordance, the tray, the palette, Settings). */
+  updateOpen: boolean;
 }
 
-let state: UiState = { paletteOpen: false, shortcutsOpen: false };
+let state: UiState = { paletteOpen: false, shortcutsOpen: false, updateOpen: false };
 const subs = new Set<() => void>();
 
 export function setUi(patch: Partial<UiState>): void {

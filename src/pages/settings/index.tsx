@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Bell, DatabaseBackup, FileJson, Info, MonitorCog, Palette, Server, ShieldCheck, type LucideIcon } from "lucide-react";
+import { ArrowUpCircle, Bell, DatabaseBackup, FileJson, Info, MonitorCog, Palette, Server, ShieldCheck, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useLocalT } from "@/i18n";
 import { useSettings } from "@/lib/api/hooks";
@@ -9,6 +9,7 @@ import { AboutSection } from "./AboutSection";
 import { BackupSection } from "./BackupSection";
 import { ConfigSection } from "./ConfigSection";
 import { ServerSection } from "./ServerSection";
+import { UpdatesSection } from "./UpdatesSection";
 import { AppearanceSection, ApprovalSection, BehaviorSection, NotificationsSection } from "./PreferenceSections";
 
 const SECTIONS: { id: string; label: SettingsKey; icon: LucideIcon }[] = [
@@ -17,6 +18,7 @@ const SECTIONS: { id: string; label: SettingsKey; icon: LucideIcon }[] = [
   { id: "appearance", label: "secAppearance", icon: Palette },
   { id: "notifications", label: "secNotifications", icon: Bell },
   { id: "behavior", label: "secBehavior", icon: MonitorCog },
+  { id: "updates", label: "secUpdates", icon: ArrowUpCircle },
   { id: "config", label: "secConfig", icon: FileJson },
   { id: "backup", label: "secBackup", icon: DatabaseBackup },
   { id: "about", label: "secAbout", icon: Info },
@@ -100,6 +102,7 @@ export default function SettingsPage() {
                 <AppearanceSection />
                 <NotificationsSection />
                 <BehaviorSection />
+                <UpdatesSection />
                 <ConfigSection />
                 <BackupSection />
                 <AboutSection />

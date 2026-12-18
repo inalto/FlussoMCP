@@ -25,7 +25,8 @@ pub mod server;
 
 pub use access::{Availability, CallContext, ToolView};
 pub use engine::{
-    ACTIVITY_RETENTION_DAYS, CallError, Engine, HOUSEKEEPING_INTERVAL, ToolResult, action_status_json, decide,
+    ACTIVITY_RETENTION_DAYS, APPROVALS_HELD, CallError, Engine, HOUSEKEEPING_INTERVAL, ToolResult, action_status_json,
+    decide,
 };
 pub use error::ToolError;
 pub use server::{ServerHandle, serve};

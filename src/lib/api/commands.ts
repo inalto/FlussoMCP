@@ -61,6 +61,7 @@ import type {
   TagWithUsage,
   ToolInfo,
   ToolSettingsPatch,
+  UpdateStatus,
 } from "./types";
 
 /** Argument object of a command without parameters. */
@@ -220,6 +221,20 @@ export interface Commands {
   open_data_dir: { args: NoArgs; result: null };
   /** Relaunches the app (needed after scheduling a restore). */
   app_restart: { args: NoArgs; result: null };
+
+  // ------------------------------------------------------------------ Updates (Aggiornamenti)
+  /** Current updater state. */
+  update_status: { args: NoArgs; result: UpdateStatus };
+  /** Manual check ("Controlla ora"): ignores the skipped version and reports errors. */
+  update_check: { args: NoArgs; result: UpdateStatus };
+  /** Only when a release is `available` (or its install failed): downloads with progress
+   *  (`update-status`), verifies the signature, stops the MCP server, installs and relaunches.
+   *  Rejects with `conflict` while an action is executing. */
+  update_install: { args: NoArgs; result: UpdateStatus };
+  /** "Salta questa versione": the automatic check will not announce it again. */
+  update_skip_version: { args: NoArgs; result: UpdateStatus };
+  /** "Più tardi": the release stays available, without further reminders in this run. */
+  update_dismiss: { args: NoArgs; result: UpdateStatus };
 }
 
 export type CommandName = keyof Commands;
@@ -236,6 +251,10 @@ export interface AppEvents {
   "server-status": ServerStatus;
   /** Settings changed (also from tray menu or auto-approve expiry). */
   "settings-changed": Settings;
+  /** Updater state changed (check, progress, errors). */
+  "update-status": UpdateStatus;
+  /** Show the update dialog (tray entry "Aggiornamento disponibile…"). No payload. */
+  "update-open": null;
 }
 
 export type EventName = keyof AppEvents;

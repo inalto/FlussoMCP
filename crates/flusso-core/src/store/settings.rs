@@ -21,6 +21,8 @@ pub mod keys {
     pub const BACKUP_KEEP: &str = "backup.keep";
     pub const APP_CLOSE_TO_TRAY: &str = "app.close_to_tray";
     pub const NOTIFICATIONS_ENABLED: &str = "notifications.enabled";
+    pub const UPDATES_AUTO_CHECK: &str = "updates.auto_check";
+    pub const UPDATES_SKIPPED_VERSION: &str = "updates.skipped_version";
     /// Prefix of keys reserved for internal bookkeeping (never exported).
     pub const INTERNAL_PREFIX: &str = "internal.";
 }
@@ -47,6 +49,8 @@ pub(crate) fn settings_to_pairs(s: &Settings, include_runtime: bool) -> Vec<(&'s
         (keys::BACKUP_KEEP, to_json(s.backup.keep)),
         (keys::APP_CLOSE_TO_TRAY, to_json(s.app.close_to_tray)),
         (keys::NOTIFICATIONS_ENABLED, to_json(s.notifications.enabled)),
+        (keys::UPDATES_AUTO_CHECK, to_json(s.updates.auto_check)),
+        (keys::UPDATES_SKIPPED_VERSION, to_json(&s.updates.skipped_version)),
     ];
     if include_runtime {
         v.push((keys::SERVER_PAUSED, to_json(s.server.paused)));
@@ -70,6 +74,8 @@ fn apply_pair(s: &mut Settings, key: &str, value: Value) -> std::result::Result<
         keys::BACKUP_KEEP => s.backup.keep = fv(value)?,
         keys::APP_CLOSE_TO_TRAY => s.app.close_to_tray = fv(value)?,
         keys::NOTIFICATIONS_ENABLED => s.notifications.enabled = fv(value)?,
+        keys::UPDATES_AUTO_CHECK => s.updates.auto_check = fv(value)?,
+        keys::UPDATES_SKIPPED_VERSION => s.updates.skipped_version = fv(value)?,
         _ => {}
     }
     Ok(())
@@ -128,7 +134,17 @@ pub(crate) fn validate(s: &Settings) -> Result<()> {
     if !(1..=365).contains(&s.backup.keep) {
         return bad("backup.keep must be between 1 and 365");
     }
+    if let Some(v) = &s.updates.skipped_version
+        && !valid_skipped_version(v)
+    {
+        return bad("updates.skipped_version is not a valid version");
+    }
     Ok(())
+}
+
+/// A skipped version is a short version string such as `0.2.0` or `1.0.0-beta.1`.
+fn valid_skipped_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
 impl Store {
@@ -171,6 +187,9 @@ impl Store {
             if let Some(v) = patch.notifications_enabled {
                 s.notifications.enabled = v;
             }
+            if let Some(v) = patch.updates_auto_check {
+                s.updates.auto_check = v;
+            }
             validate(&s)?;
             write_pairs(tx, &settings_to_pairs(&s, false))?;
             Ok(s)
@@ -190,6 +209,17 @@ impl Store {
         self.with_tx(|tx| {
             write_pairs(tx, &[(keys::APPROVAL_AUTO_ALL_UNTIL, to_json(value))])?;
             read_settings(tx)
+        })
+    }
+
+    /// Records the release the user chose to skip (`None` = announce every new release again).
+    pub fn set_skipped_update_version(&self, version: Option<&str>) -> Result<Settings> {
+        self.with_tx(|tx| {
+            let mut s = read_settings(tx)?;
+            s.updates.skipped_version = version.map(str::to_owned);
+            validate(&s)?;
+            write_pairs(tx, &[(keys::UPDATES_SKIPPED_VERSION, to_json(&s.updates.skipped_version))])?;
+            Ok(s)
         })
     }
 
@@ -251,6 +281,27 @@ mod tests {
         let st = s.set_auto_approve(AutoApprove::Forever).unwrap();
         assert_eq!(st.approval.auto_all_until, AutoApprove::Forever);
         assert_eq!(s.get_setting_value(keys::APPROVAL_AUTO_ALL_UNTIL).unwrap(), Some(Value::from("forever")));
+    }
+
+    #[test]
+    fn update_settings_defaults_and_skip() {
+        let s = store();
+        let st = s.get_settings().unwrap();
+        assert!(st.updates.auto_check);
+        assert_eq!(st.updates.skipped_version, None);
+        let st = s.update_settings(&SettingsPatch { updates_auto_check: Some(false), ..Default::default() }).unwrap();
+        assert!(!st.updates.auto_check);
+        let st = s.set_skipped_update_version(Some("0.2.0")).unwrap();
+        assert_eq!(st.updates.skipped_version.as_deref(), Some("0.2.0"));
+        assert_eq!(s.get_settings().unwrap().updates.skipped_version.as_deref(), Some("0.2.0"));
+        assert!(s.set_skipped_update_version(Some("0.2.0; rm -rf")).is_err());
+        assert!(s.set_skipped_update_version(Some("")).is_err());
+        assert_eq!(s.set_skipped_update_version(None).unwrap().updates.skipped_version, None);
+        // older exports have no `updates` group
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("updates");
+        let old: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(old.updates, crate::models::UpdateSettings::default());
     }
 
     #[test]

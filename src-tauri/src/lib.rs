@@ -8,7 +8,8 @@
 //! Startup (see `docs/CONTRACTS.md` section 4): data dir -> pending restore -> store ->
 //! vault (recovery dialog on a master-key problem) -> engine (stale actions failed, overdue
 //! expired, housekeeping) -> MCP server per settings (a bind error such as "port in use" is
-//! kept in the status and shown by the UI; the app still opens) -> daily auto-backup.
+//! kept in the status and shown by the UI; the app still opens) -> daily auto-backup ->
+//! automatic update check (release builds; announces, never installs: see [`updater`]).
 
 pub mod commands;
 pub mod error;
@@ -16,6 +17,7 @@ mod events;
 mod logging;
 pub mod state;
 mod tray;
+pub mod updater;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,6 +121,7 @@ fn spawn_auto_backup(core: Arc<Core>) {
 
 fn setup(app: &mut tauri::App) {
     let handle = app.handle().clone();
+    app.manage(updater::UpdateService::new(handle.clone()));
     match tauri::async_runtime::block_on(startup()) {
         Ok(core) => {
             let core = Arc::new(core);
@@ -135,6 +138,7 @@ fn setup(app: &mut tauri::App) {
             spawn_tray_theme_watch(handle.clone());
             core.engine.publish_queue_changed();
             spawn_auto_backup(core);
+            updater::UpdateService::spawn_auto_check(handle.clone());
         }
         Err(StartupFailure::MasterKey { store, paths, detail }) => {
             tracing::error!(error = %detail, "vault master key problem");
@@ -246,8 +250,19 @@ pub(crate) fn toggle_pause(app: &AppHandle) {
     }
 }
 
-/// Stops the MCP server (bounded) and exits.
+/// Whether an update is being downloaded or installed (quitting now would interrupt it).
+fn update_in_progress(app: &AppHandle) -> bool {
+    app.try_state::<updater::UpdateService>().is_some_and(|u| u.is_installing())
+}
+
+/// Stops the MCP server (bounded) and exits. While an update installs, shows the window
+/// (with its progress) instead: the installer closes and reopens the app by itself.
 pub(crate) fn quit(app: &AppHandle) {
+    if update_in_progress(app) {
+        tracing::info!("quit ignored: an update is being installed");
+        tray::open_update_dialog(app);
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         stop_engine(&app).await;
@@ -280,6 +295,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        // Updates are checked, downloaded and verified from Rust only (no webview permission).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(commands::handler())
         .setup(|app| {
             setup(app);
@@ -287,7 +304,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
-                if close_to_tray(window.app_handle()) {
+                if update_in_progress(window.app_handle()) && !close_to_tray(window.app_handle()) {
+                    // Closing would quit in the middle of the installation.
+                    api.prevent_close();
+                    tray::open_update_dialog(window.app_handle());
+                } else if close_to_tray(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
                     #[cfg(target_os = "linux")]
@@ -312,6 +333,14 @@ pub fn run() {
         }
     };
     app.run(|app, event| match event {
+        // Quit from the OS (macOS Cmd+Q / Dock / app menu, logout) while an update replaces the
+        // app: keep running and show the progress. `code` is `None` only for such user exits;
+        // `AppHandle::exit` / `restart` (the updater's own relaunch) pass a code and go through.
+        RunEvent::ExitRequested { api, code: None, .. } if update_in_progress(app) => {
+            tracing::info!("exit request ignored: an update is being installed");
+            api.prevent_exit();
+            tray::open_update_dialog(app);
+        }
         RunEvent::Exit => {
             tauri::async_runtime::block_on(stop_engine(app));
         }

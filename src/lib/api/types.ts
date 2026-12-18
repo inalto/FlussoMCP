@@ -599,10 +599,12 @@ export interface Settings {
   backup: { auto: boolean; keep: number };
   app: { close_to_tray: boolean };
   notifications: { enabled: boolean };
+  /** In-app updates: automatic check, and the release the user chose to skip. */
+  updates: { auto_check: boolean; skipped_version: string | null };
 }
 
 /** Partial update (runtime switches have dedicated commands). Ranges: port 1024–65535,
- *  wait_seconds 0–120, expire_hours 1–720, backup_keep 1–365. */
+ *  wait_seconds 0–45, expire_hours 1–720, backup_keep 1–365. */
 export interface SettingsPatch {
   server_port?: number | null;
   server_bind_lan?: boolean | null;
@@ -614,6 +616,7 @@ export interface SettingsPatch {
   backup_keep?: number | null;
   app_close_to_tray?: boolean | null;
   notifications_enabled?: boolean | null;
+  updates_auto_check?: boolean | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -665,6 +668,46 @@ export interface AppInfo {
   /** Backup scheduled for restore at next start. */
   pending_restore: string | null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// In-app updates
+// ---------------------------------------------------------------------------------------------
+
+/** Updater state (`update_status`, event `update-status`). Nothing is installed without
+ *  `update_install`, which the user starts from the update dialog. */
+export type UpdateStatus =
+  /** Nothing checked yet in this run, or the announced release was skipped. */
+  | { state: "idle" }
+  | { state: "checking" }
+  | {
+      state: "available";
+      version: string;
+      current_version: string;
+      /** Release notes, plain text / light markdown (never rendered as HTML). */
+      notes: string | null;
+      pub_date: Timestamp | null;
+    }
+  /** `total` null when the server does not send the size. */
+  | { state: "downloading"; version: string; downloaded: number; total: number | null }
+  /** Downloaded and signature verified; the installer is about to run. */
+  | { state: "ready"; version: string }
+  /** The installer runs; the app closes and reopens. */
+  | { state: "installing"; version: string }
+  | { state: "up_to_date"; checked_at: Timestamp; current_version: string }
+  /** `version` set = installing that release failed (retry installs); null = the check failed. */
+  | { state: "error"; message: string; version: string | null }
+  /** A newer release exists but this build cannot update in place (Linux deb/rpm, dev build). */
+  | {
+      state: "unsupported";
+      reason: string;
+      release_url: string;
+      version: string;
+      current_version: string;
+      notes: string | null;
+      pub_date: Timestamp | null;
+    };
+
+export type UpdateState = UpdateStatus["state"];
 
 // ---------------------------------------------------------------------------------------------
 // Export / import / backup

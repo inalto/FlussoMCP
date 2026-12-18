@@ -74,6 +74,9 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
                         t.set_paused(settings.server.paused);
                         t.set_language(settings.ui.language);
                     }
+                    if let Some(u) = app.try_state::<crate::updater::UpdateService>() {
+                        u.auto_check_changed(settings.updates.auto_check);
+                    }
                 }
                 AppEvent::ActivityAdded(_) => {}
             }
@@ -81,7 +84,7 @@ pub fn spawn_forwarder(app: AppHandle, core: Arc<Core>) {
     });
 }
 
-fn window_in_front(app: &AppHandle) -> bool {
+pub(crate) fn window_in_front(app: &AppHandle) -> bool {
     app.get_webview_window("main").is_some_and(|w| {
         w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
     })

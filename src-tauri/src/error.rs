@@ -99,6 +99,10 @@ fn entity_it(entity: &str) -> &'static str {
 fn translate_detail(detail: &str) -> Option<String> {
     const EXACT: &[(&str, &str)] = &[
         ("the server is paused", "Il server MCP è in pausa."),
+        (
+            flusso_engine::APPROVALS_HELD,
+            "È in corso l'installazione di un aggiornamento: le approvazioni sono sospese fino al riavvio dell'app.",
+        ),
         ("the action has expired and can no longer be approved", "L'azione è scaduta e non può più essere approvata."),
         (
             "the API key that requested this action no longer exists",
@@ -317,6 +321,8 @@ mod tests {
     fn localizes_known_and_unknown_details() {
         let e = CmdError::from(CoreError::Conflict("the action is no longer pending (status: done)".into()));
         assert_eq!(e.message(), "L'azione non è più in attesa (stato: completata).");
+        let e = CmdError::from(CoreError::Conflict(flusso_engine::APPROVALS_HELD.into()));
+        assert!(e.message().starts_with("È in corso l'installazione di un aggiornamento"), "{}", e.message());
         let e = CmdError::from(CoreError::InvalidInput("something new".into()));
         assert_eq!(e.message(), "Dati non validi: something new");
         assert_eq!(e.code(), "invalid_input");

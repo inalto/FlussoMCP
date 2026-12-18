@@ -1196,6 +1196,21 @@ pub struct NotificationSettings {
     pub enabled: bool,
 }
 
+/// In-app updates from the GitHub releases (nothing is ever installed without the user).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    /// Check for a new release shortly after startup and then every few hours.
+    pub auto_check: bool,
+    /// Version the user chose to skip: the automatic check does not announce it again.
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto_check: true, skipped_version: None }
+    }
+}
+
 /// All settings, grouped like the `settings` keys (`server.port` -> `server.port`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -1205,6 +1220,9 @@ pub struct Settings {
     pub backup: BackupSettings,
     pub app: AppSettings,
     pub notifications: NotificationSettings,
+    /// Missing in files exported by older versions: defaults then.
+    #[serde(default)]
+    pub updates: UpdateSettings,
 }
 
 impl Default for Settings {
@@ -1216,6 +1234,7 @@ impl Default for Settings {
             backup: BackupSettings { auto: true, keep: 7 },
             app: AppSettings { close_to_tray: true },
             notifications: NotificationSettings { enabled: true },
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -1244,6 +1263,8 @@ pub struct SettingsPatch {
     pub app_close_to_tray: Option<bool>,
     #[serde(default)]
     pub notifications_enabled: Option<bool>,
+    #[serde(default)]
+    pub updates_auto_check: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------------------------
