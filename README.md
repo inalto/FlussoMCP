@@ -69,9 +69,14 @@ L'auto-approvazione si può attivare in modo mirato, per un tempo limitato.
   `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`); quella privata **non è nel repository**: sta nel secret
   GitHub `TAURI_SIGNING_PRIVATE_KEY` (con la sua password in `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) e la usa solo il
   workflow di release. La firma lega anche il numero di versione (`requireSignedVersion`), così una risposta
-  manipolata non può far installare una release vecchia. Attenzione: l'app e gli installer **non** sono firmati con
-  un certificato di sviluppatore (Authenticode / Apple Developer ID), quindi Windows SmartScreen e macOS Gatekeeper
-  chiedono conferma alla prima installazione.
+  manipolata non può far installare una release vecchia.
+- **Firma macOS**: su macOS l'app, `flusso-bridge`, i pacchetti di aggiornamento e i DMG sono firmati con il
+  certificato Developer ID Application di Martini Multimedia s.a.s. e notarizzati da Apple, quindi Gatekeeper non
+  chiede conferma. Il workflow usa i secret `APPLE_CERTIFICATE` (il `.p12` con certificato e chiave privata, in
+  base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID` e `APPLE_PASSWORD` (password specifica per app dell'account
+  Apple); se ne manca uno si ferma prima di compilare, e se l'app non risulta firmata e notarizzata la release resta
+  in bozza. Gli installer per Windows **non** sono firmati con un certificato Authenticode: SmartScreen chiede
+  conferma alla prima installazione.
 - **Release**: il workflow `.github/workflows/release.yml` crea una release in bozza, compila in parallelo i quattro
   pacchetti (Windows x64, Linux x64, macOS Apple Silicon e Intel) caricando installer, pacchetti di aggiornamento e
   file `.sig`, poi un ultimo job costruisce `latest.json` dalle firme (`scripts/updater-manifest.mjs`), controlla che

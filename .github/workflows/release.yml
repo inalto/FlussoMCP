@@ -18,6 +18,12 @@ name: Release
 #
 # Secrets: TAURI_SIGNING_PRIVATE_KEY (minisign private key matching the pubkey in
 # src-tauri/tauri.conf.json) and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (its password, if any).
+#
+# macOS builds are signed with a Developer ID Application certificate and notarized by Apple
+# (the app, flusso-bridge inside it, the update packages built from it and the DMG). Secrets:
+# APPLE_CERTIFICATE (base64 of the .p12 with certificate and private key),
+# APPLE_CERTIFICATE_PASSWORD (the .p12 password), APPLE_ID (Apple Account email) and
+# APPLE_PASSWORD (an app-specific password of that account). The team is APPLE_TEAM_ID below.
 on:
   push:
     tags: ["v*"]
@@ -50,6 +56,22 @@ jobs:
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY missing: update packages cannot be signed."
+            exit 1
+          fi
+
+      - name: Apple signing secrets present
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          MISSING=""
+          for S in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD; do
+            if [ -z "${!S}" ]; then MISSING="$MISSING $S"; fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::Secrets missing:$MISSING. The macOS builds cannot be signed and notarized."
             exit 1
           fi
 
@@ -90,8 +112,8 @@ jobs:
 
           L'app avvisa quando esce una nuova versione e si aggiorna da sola solo dopo la tua approvazione (Windows, macOS e AppImage su Linux; con i pacchetti deb/rpm si scarica il nuovo pacchetto da qui). I pacchetti di aggiornamento sono firmati e l'app ne verifica la firma prima di installarli.
 
-          Gli installer non sono firmati con un certificato di sviluppatore: al primo avvio Windows (SmartScreen) e macOS (Gatekeeper) chiedono conferma.
-          Su macOS, se l'app risulta "danneggiata": `xattr -cr /Applications/FlussoMCP.app`.
+          Su macOS i DMG sono firmati con un certificato Developer ID e notarizzati da Apple: l'app si apre senza avvisi di Gatekeeper.
+          Gli installer per Windows non sono firmati con un certificato di sviluppatore: al primo avvio SmartScreen chiede conferma.
           EOF
           )" --jq .id)
             echo "Created draft release $ID for $TAG"
@@ -103,6 +125,9 @@ jobs:
     name: ${{ matrix.name }}
     needs: release
     runs-on: ${{ matrix.os }}
+    env:
+      # Developer ID team of Martini Multimedia s.a.s. (public: it is in every signature).
+      APPLE_TEAM_ID: 5DT95TV7G5
     strategy:
       fail-fast: false
       matrix:
@@ -168,6 +193,37 @@ jobs:
           cp "target/${{ matrix.target }}/release/flusso-bridge$EXT" \
              "src-tauri/binaries/flusso-bridge-${{ matrix.target }}$EXT"
 
+      # The certificate goes into a temporary keychain that both the Tauri build (app and
+      # flusso-bridge) and the DMG step below use. APPLE_SIGNING_IDENTITY makes the Tauri CLI
+      # sign with it (hardened runtime) and, with APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID,
+      # notarize and staple the app before it packs the update package.
+      - name: Import the Developer ID certificate (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW="$(openssl rand -hex 24)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developerid.p12"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security import "$RUNNER_TEMP/developerid.p12" -k "$KC" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productsign
+          rm -f "$RUNNER_TEMP/developerid.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          ID="$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          if [ -z "$ID" ]; then
+            echo "::error::APPLE_CERTIFICATE holds no Developer ID Application identity with its private key."
+            exit 1
+          fi
+          echo "Signing as: $ID"
+          echo "APPLE_SIGNING_IDENTITY=$ID" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
       # tauri.release.conf.json turns on createUpdaterArtifacts: the CLI signs the update
       # packages with the key below and writes the .sig files next to them.
       - name: Build installers and upload them to the draft release
@@ -176,6 +232,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
         with:
           releaseId: ${{ needs.release.outputs.release_id }}
           # tauri-action also uploads its own latest.json; the publish job replaces it with
@@ -183,6 +241,62 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+
+      # Fails the build (so the release stays a draft) unless the app, flusso-bridge and the
+      # app inside the update package are signed and notarized. Then the DMG itself is signed,
+      # notarized and stapled, and replaces the one tauri-action uploaded.
+      - name: Check the signed app, notarize the DMG and replace it on the draft (macOS)
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TAG: ${{ needs.release.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          B="target/$TARGET/release/bundle"
+          check_app() {
+            codesign --verify --deep --strict "$1"
+            xcrun stapler validate "$1"
+            spctl -a -vv -t exec "$1"
+            for BIN in "$1"/Contents/MacOS/*; do
+              codesign -dvv "$BIN" 2>&1 | grep -q 'flags=.*runtime' \
+                || { echo "::error::$BIN is not signed with the hardened runtime."; exit 1; }
+              codesign -dvv "$BIN" 2>&1 | grep -q "TeamIdentifier=$APPLE_TEAM_ID" \
+                || { echo "::error::$BIN is not signed by team $APPLE_TEAM_ID."; exit 1; }
+            done
+          }
+          check_app "$B/macos/FlussoMCP.app"
+          UPD="$(mktemp -d)"
+          tar -xzf "$(ls "$B"/macos/*.app.tar.gz)" -C "$UPD"
+          check_app "$UPD/FlussoMCP.app"
+
+          DMGS=("$B"/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -ne 1 ]; then echo "::error::Expected one DMG, found: ${DMGS[*]}"; exit 1; fi
+          DMG="${DMGS[0]}"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" --keychain "$SIGNING_KEYCHAIN" "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait --timeout 60m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          if [ "$(jq -r .status "$RUNNER_TEMP/notary.json")" != "Accepted" ]; then
+            xcrun notarytool log "$(jq -r .id "$RUNNER_TEMP/notary.json")" --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            echo "::error::Apple did not accept $(basename "$DMG")."
+            exit 1
+          fi
+          xcrun stapler staple "$DMG"
+          spctl -a -vv -t open --context context:primary-signature "$DMG"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" > /dev/null
+          check_app "$MNT/FlussoMCP.app"
+          hdiutil detach "$MNT" > /dev/null
+          gh release upload "$TAG" "$DMG" --clobber --repo "${{ github.repository }}"
+          echo "Replaced $(basename "$DMG") on the draft of $TAG"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$SIGNING_KEYCHAIN" || true; fi
 
   publish:
     name: latest.json and publish
